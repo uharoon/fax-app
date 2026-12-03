@@ -1,5 +1,5 @@
-# Replace with your own (sub)domain pointing at the VPS. Caddy gets the HTTPS certificate automatically.
-fax.example.com {
+# Hostname pointing at the VPS. Caddy gets the HTTPS certificate automatically.
+uharoon-fax.duckdns.org {
     request_body {
         max_size 25MB
     }
