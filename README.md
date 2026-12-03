@@ -46,6 +46,16 @@ Open `https://YOUR-DOMAIN` and sign in with `APP_PASSWORD`.
   webhook is not reaching the app: check the webhook URL in the Telnyx fax app and that
   `TELNYX_PUBLIC_KEY` is set.
 
+## Email notifications (optional)
+
+Fill in the `SMTP_*` settings in `.env` and restart (`sudo systemctl restart fax`). You then get an email when:
+
+- a sent fax is delivered, or fails (with the reason);
+- a fax arrives, with the PDF attached (up to 15 MB; larger ones stay in the app only).
+
+For Gmail use `smtp.gmail.com`, port `587`, and an app password. If no email arrives,
+`journalctl -u fax` shows "Could not send notification email" with the cause.
+
 ## Notes
 
 - Faxes are stored in `DATA_DIR` (`sent/`, `received/`, and `faxes.db`). Back that folder up if the faxes matter.

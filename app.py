@@ -7,10 +7,12 @@ import hmac
 import os
 import re
 import secrets
+import smtplib
 import sqlite3
 import time
 import uuid
 from datetime import datetime, timezone
+from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
 
@@ -40,6 +42,15 @@ FROM_NUMBER = env("TELNYX_FROM_NUMBER", required=True)
 PUBLIC_KEY = env("TELNYX_PUBLIC_KEY", "")
 APP_PASSWORD = env("APP_PASSWORD", required=True)
 DATA_DIR = Path(env("DATA_DIR", "./data")).resolve()
+
+# Email notifications are optional: leave SMTP_HOST empty to turn them off.
+SMTP_HOST = env("SMTP_HOST", "")
+SMTP_PORT = int(env("SMTP_PORT", "587"))
+SMTP_USER = env("SMTP_USER", "")
+SMTP_PASSWORD = env("SMTP_PASSWORD", "")
+SMTP_FROM = env("SMTP_FROM", "") or SMTP_USER
+NOTIFY_EMAIL = env("NOTIFY_EMAIL", "") or SMTP_USER
+MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 
 (DATA_DIR / "sent").mkdir(parents=True, exist_ok=True)
 (DATA_DIR / "received").mkdir(parents=True, exist_ok=True)
@@ -287,6 +298,62 @@ def fax_file(fax_id):
     return send_file(path)
 
 
+# ---------- email notifications ----------
+
+def send_email(subject, text, attachment=None):
+    """Send a notification. Never raises: a mail problem must not break fax handling."""
+    if not (SMTP_HOST and SMTP_FROM and NOTIFY_EMAIL):
+        return
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = SMTP_FROM
+    msg["To"] = NOTIFY_EMAIL
+    try:
+        if attachment:
+            path = Path(attachment)
+            if path.stat().st_size <= MAX_ATTACHMENT_BYTES:
+                msg.set_content(text)
+                msg.add_attachment(path.read_bytes(), maintype="application", subtype="pdf",
+                                   filename="fax.pdf")
+            else:
+                msg.set_content(text + "\n\nThe document is too large to attach. Open it in the fax tool.")
+        else:
+            msg.set_content(text)
+
+        if SMTP_PORT == 465:
+            server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30)
+        else:
+            server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30)
+        with server:
+            if SMTP_PORT != 465:
+                server.starttls()
+            if SMTP_USER:
+                server.login(SMTP_USER, SMTP_PASSWORD)
+            server.send_message(msg)
+    except Exception:
+        app.logger.exception("Could not send notification email")
+
+
+def notify(event, direction, p, attachment=None):
+    sender, recipient = p.get("from") or "unknown", p.get("to") or "unknown"
+    pages = p.get("page_count")
+    page_text = f"Pages: {pages}\n" if pages else ""
+    if event == "fax.delivered":
+        send_email(f"Fax delivered to {recipient}",
+                   f"Your fax to {recipient} was delivered.\n{page_text}")
+    elif event == "fax.received":
+        send_email(f"Fax received from {sender}",
+                   f"A fax from {sender} arrived on {recipient}.\n{page_text}", attachment)
+    elif event == "fax.failed":
+        reason = p.get("failure_reason") or "no reason given"
+        if direction == "inbound":
+            send_email(f"Incoming fax from {sender} failed",
+                       f"A fax from {sender} could not be received.\nReason: {reason}\n")
+        else:
+            send_email(f"Fax to {recipient} failed",
+                       f"Your fax to {recipient} was not delivered.\nReason: {reason}\n")
+
+
 # ---------- Telnyx webhook ----------
 
 def verify_telnyx_signature():
@@ -332,7 +399,8 @@ def telnyx_webhook():
 
     conn = db()
     row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
-    if row is None:
+    is_new = row is None
+    if is_new:
         conn.execute(
             "INSERT OR IGNORE INTO faxes (id, direction, from_number, to_number, status, created_at, updated_at)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -341,24 +409,33 @@ def telnyx_webhook():
         row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
 
     # Webhooks can arrive out of order: never move a finished fax back to an earlier state.
+    new_status = p.get("status") or event.removeprefix("fax.")
     if row["status"] not in FINAL_STATUSES or event in ("fax.delivered", "fax.failed", "fax.received"):
         conn.execute(
             "UPDATE faxes SET status = ?, page_count = COALESCE(?, page_count),"
             " failure_reason = COALESCE(?, failure_reason), updated_at = ? WHERE id = ?",
-            (p.get("status") or event.removeprefix("fax."), p.get("page_count"),
-             p.get("failure_reason"), now(), fax_id),
+            (new_status, p.get("page_count"), p.get("failure_reason"), now(), fax_id),
         )
 
+    downloaded = None
     if event == "fax.received" and p.get("media_url") and not row["file_path"]:
         try:
             # The link is short-lived, so fetch the PDF right away.
-            path = download_received(fax_id, p["media_url"])
-            conn.execute("UPDATE faxes SET file_path = ? WHERE id = ?", (path, fax_id))
+            downloaded = download_received(fax_id, p["media_url"])
+            conn.execute("UPDATE faxes SET file_path = ? WHERE id = ?", (downloaded, fax_id))
         except requests.RequestException:
             conn.commit()
             abort(500)  # Telnyx will retry the webhook
 
     conn.commit()
+
+    # Email once per outcome: Telnyx can repeat a webhook, so skip ones already recorded.
+    if event == "fax.received":
+        if downloaded:
+            notify(event, row["direction"], p, downloaded)
+    elif event in ("fax.delivered", "fax.failed") and (is_new or row["status"] != new_status):
+        notify(event, row["direction"], p)
+
     return "", 200
 
 
