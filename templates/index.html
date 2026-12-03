@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf" content="{{ csrf_token() }}">
+  <title>Fax</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=asset_version) }}">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6"/><rect x="3" y="9" width="18" height="9" rx="2"/><path d="M7 14h10v7H7z"/></svg>
+        </span>
+        <span>Fax</span>
+        <span class="number-pill" id="my-number" data-number="{{ from_number }}" title="Your fax number"></span>
+      </div>
+      <div class="topbar-right">
+        <span class="health-pill" id="health-pill" data-state="off"><span class="dot"></span><span id="health-pill-text">Checking…</span></span>
+        <form method="post" action="{{ url_for('logout') }}">
+          <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <button class="btn btn-ghost">Sign out</button>
+        </form>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <section class="grid-top">
+      <div class="card">
+        <h2>Send a fax</h2>
+        <form id="send-form" class="stack" novalidate>
+          <label class="field">
+            <span>Fax number</span>
+            <input id="to" name="to" type="tel" inputmode="tel" autocomplete="off" placeholder="(312) 555-0123">
+            <small id="to-hint" class="hint">US numbers need only the area code. Other countries: start with + and the country code.</small>
+          </label>
+
+          <div class="field">
+            <span>Document</span>
+            <label id="drop" class="drop" tabindex="0">
+              <input id="file" name="document" type="file" accept=".pdf,.tif,.tiff,.jpg,.jpeg,.png,.doc,.docx,.rtf,.txt" hidden>
+              <span id="drop-empty">
+                <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3"/></svg>
+                <strong>Drop a document here, or click to choose</strong>
+                <small>PDF works best. Images and Word files also work. Up to 20 MB.</small>
+              </span>
+              <span id="drop-file" hidden>
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>
+                <span class="drop-file-text"><strong id="file-name"></strong><small id="file-size"></small></span>
+                <button type="button" id="file-clear" class="btn btn-ghost btn-small">Remove</button>
+              </span>
+            </label>
+          </div>
+
+          <div id="form-error" class="alert" role="alert" hidden></div>
+          <div id="progress" class="progress" hidden><div id="progress-bar" class="progress-bar"></div></div>
+          <button id="send-btn" class="btn btn-primary btn-block">Send fax</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>System status</h2>
+          <span class="muted small" id="refreshed"></span>
+        </div>
+        <ul id="health-list" class="health-list">
+          <li class="skeleton"></li><li class="skeleton"></li><li class="skeleton"></li><li class="skeleton"></li>
+        </ul>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head"><h2>Last 30 days</h2></div>
+      <div id="stats" class="stats">
+        <div class="stat skeleton"></div><div class="stat skeleton"></div><div class="stat skeleton"></div><div class="stat skeleton"></div><div class="stat skeleton"></div>
+      </div>
+    </section>
+
+    <section class="card card-flush">
+      <div class="activity-head">
+        <h2>Activity</h2>
+        <div class="tabs" id="tabs" role="tablist">
+          <button role="tab" data-filter="all" aria-selected="true">All</button>
+          <button role="tab" data-filter="active">In progress <span class="count" id="count-active"></span></button>
+          <button role="tab" data-filter="sent">Sent</button>
+          <button role="tab" data-filter="received">Received</button>
+          <button role="tab" data-filter="failed">Failed <span class="count" id="count-failed"></span></button>
+        </div>
+        <input id="search" class="search" type="search" placeholder="Search number or file" aria-label="Search faxes">
+      </div>
+      <ul id="list" class="fax-list" aria-live="polite"></ul>
+      <div id="empty" class="empty" hidden></div>
+    </section>
+  </main>
+
+  <div id="scrim" class="scrim" hidden></div>
+  <aside id="drawer" class="drawer" hidden aria-label="Fax details">
+    <div class="drawer-head">
+      <h2 id="drawer-title">Fax</h2>
+      <button id="drawer-close" class="btn btn-ghost btn-small" aria-label="Close details">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+  <script src="{{ url_for('static', filename='app.js', v=asset_version) }}"></script>
+</body>
+</html>

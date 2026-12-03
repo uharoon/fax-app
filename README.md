@@ -46,6 +46,21 @@ Open `https://YOUR-DOMAIN` and sign in with `APP_PASSWORD`.
   webhook is not reaching the app: check the webhook URL in the Telnyx fax app and that
   `TELNYX_PUBLIC_KEY` is set.
 
+## The dashboard
+
+- **Send a fax:** type the number, drop in a document, send. Progress shows in the Activity list.
+- **System status:** Telnyx connection and account balance, whether status updates are arriving,
+  email notifications, and free disk space. The dot in the top bar turns amber or red if any of these needs attention.
+- **Last 30 days:** counts of sent, delivered, failed and received faxes, and pages.
+- **Activity:** every fax, updating live. Filter by In progress, Sent, Received or Failed, or search by
+  number or file name. Click a fax for its step-by-step history, the reason for a failure, and the document.
+
+## Updating
+
+```bash
+sudo -u fax git -C /opt/fax-app pull && sudo systemctl restart fax
+```
+
 ## Email notifications (optional)
 
 Fill in the `SMTP_*` settings in `.env` and restart (`sudo systemctl restart fax`). You then get an email when:

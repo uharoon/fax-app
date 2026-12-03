@@ -8,17 +8,18 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import smtplib
 import sqlite3
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from functools import wraps
 from pathlib import Path
 
 import requests
-from flask import (Flask, abort, flash, g, redirect, render_template_string,
+from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
                    request, send_file, session, url_for)
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
@@ -28,6 +29,32 @@ TELNYX_API = "https://api.telnyx.com/v2"
 ALLOWED_EXT = {"pdf", "tif", "tiff", "jpg", "jpeg", "png", "doc", "docx", "rtf", "txt"}
 FINAL_STATUSES = {"delivered", "failed", "received"}
 WEBHOOK_TOLERANCE_SECS = 300
+
+FAILURE_TEXT = {
+    "user_busy": "The line was busy.",
+    "receiver_no_answer": "Nobody answered.",
+    "receiver_call_dropped": "The call dropped before the fax finished.",
+    "receiver_communication_error": "The receiving machine had a communication error.",
+    "receiver_incompatible_destination": "The number answered but is not a fax machine.",
+    "receiver_invalid_number_format": "The fax number is not valid.",
+    "receiver_unallocated_number": "That number is not in service.",
+    "receiver_decline": "The call was declined.",
+    "receiver_no_response": "The receiving machine did not respond.",
+    "destination_unreachable": "The number could not be reached.",
+    "destination_invalid": "The fax number is not valid.",
+    "file_format_invalid": "The document format is not supported. Try a PDF.",
+    "file_download_failed": "Telnyx could not fetch the document from this server.",
+    "file_size_limit_exceeded": "The document is too large.",
+    "page_count_limit_exceeded": "The document has too many pages.",
+    "page_dimension_limit_exceeded": "A page in the document is too large.",
+    "unverified_origination_number": "Your Telnyx number is not allowed to send faxes yet.",
+    "account_disabled": "The Telnyx account is disabled.",
+    "connection_channel_limit_exceeded": "Too many faxes at once. Try again shortly.",
+    "sender_call_dropped": "The call dropped while sending.",
+    "sender_communication_error": "A communication error occurred while sending.",
+    "sender_no_response": "The sending side got no response.",
+    "service_unavailable": "The fax service was temporarily unavailable.",
+}
 
 
 def env(name, default=None, required=False):
@@ -43,6 +70,8 @@ FROM_NUMBER = env("TELNYX_FROM_NUMBER", required=True)
 PUBLIC_KEY = env("TELNYX_PUBLIC_KEY", "")
 APP_PASSWORD = env("APP_PASSWORD", required=True)
 DATA_DIR = Path(env("DATA_DIR", "./data")).resolve()
+# Used when a fax number is typed without a + (10 digits become +<code><number>).
+DEFAULT_COUNTRY_CODE = env("DEFAULT_COUNTRY_CODE", "1")
 
 # Email notifications are optional: leave SMTP_HOST empty to turn them off.
 SMTP_HOST = env("SMTP_HOST", "")
@@ -60,6 +89,7 @@ MEDIA_LINK_SECS = 3600
 (DATA_DIR / "sent").mkdir(parents=True, exist_ok=True)
 (DATA_DIR / "received").mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "faxes.db"
+ASSET_VERSION = str(int(time.time()))
 
 app = Flask(__name__)
 app.secret_key = env("SECRET_KEY", required=True)
@@ -68,15 +98,24 @@ app.config.update(
     SESSION_COOKIE_HTTPONLY=True,
     SESSION_COOKIE_SAMESITE="Lax",
     SESSION_COOKIE_SECURE=env("INSECURE_COOKIES", "0") != "1",
+    PERMANENT_SESSION_LIFETIME=timedelta(days=30),
 )
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+    resp.headers.setdefault("X-Frame-Options", "DENY")
+    resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    return resp
 
 
 # ---------- database ----------
 
 def db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
+        g.db = sqlite3.connect(DB_PATH, timeout=15)
         g.db.row_factory = sqlite3.Row
     return g.db
 
@@ -89,7 +128,7 @@ def close_db(_exc):
 
 
 def init_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.execute(
         """CREATE TABLE IF NOT EXISTS faxes (
             id TEXT PRIMARY KEY,
@@ -104,6 +143,23 @@ def init_db():
             updated_at TEXT NOT NULL
         )"""
     )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT UNIQUE,
+            fax_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            detail TEXT,
+            occurred_at TEXT NOT NULL
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS events_fax ON events (fax_id)")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(faxes)")}
+    if "filename" not in columns:
+        try:
+            conn.execute("ALTER TABLE faxes ADD COLUMN filename TEXT")
+        except sqlite3.OperationalError:
+            pass  # another worker added it first
     conn.commit()
     conn.close()
 
@@ -111,8 +167,20 @@ def init_db():
 init_db()
 
 
-def now():
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+def now(offset_secs=0):
+    moment = datetime.now(timezone.utc) + timedelta(seconds=offset_secs)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def iso(stamp):
+    return stamp.replace(" ", "T") + "Z" if stamp else None
+
+
+def add_event(conn, fax_id, event_type, detail=None, event_id=None):
+    conn.execute(
+        "INSERT OR IGNORE INTO events (event_id, fax_id, event_type, detail, occurred_at) VALUES (?, ?, ?, ?, ?)",
+        (event_id, fax_id, event_type, detail, now()),
+    )
 
 
 # ---------- auth / CSRF ----------
@@ -121,6 +189,8 @@ def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
         if not session.get("auth"):
+            if request.path.startswith("/api/"):
+                return jsonify(error="Signed out"), 401
             return redirect(url_for("login"))
         return view(*args, **kwargs)
     return wrapped
@@ -132,98 +202,37 @@ def csrf_token():
     return session["csrf"]
 
 
-def check_csrf():
-    sent = request.form.get("csrf", "")
-    if not hmac.compare_digest(sent, session.get("csrf", "")) or not sent:
-        abort(400, "Invalid form token, reload the page and try again.")
+def csrf_ok():
+    sent = request.headers.get("X-CSRF-Token") or request.form.get("csrf", "")
+    return bool(sent) and hmac.compare_digest(sent, session.get("csrf", ""))
 
 
-app.jinja_env.globals["csrf_token"] = csrf_token
+@app.context_processor
+def template_globals():
+    return {"csrf_token": csrf_token, "asset_version": ASSET_VERSION}
 
 
 # ---------- pages ----------
 
-LAYOUT = """<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fax</title>
-<style>
-  :root { color-scheme: light dark; }
-  body { font: 16px/1.5 system-ui, sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1rem; }
-  h1 { font-size: 1.4rem; } h2 { font-size: 1.1rem; margin-top: 2rem; }
-  form.card { border: 1px solid #8884; border-radius: 8px; padding: 1rem; display: grid; gap: .75rem; }
-  label { display: grid; gap: .25rem; font-size: .9rem; }
-  input, button { font: inherit; padding: .5rem; }
-  button { cursor: pointer; }
-  table { width: 100%; border-collapse: collapse; font-size: .9rem; }
-  th, td { text-align: left; padding: .4rem .5rem; border-bottom: 1px solid #8883; }
-  .flash { padding: .6rem .8rem; border-radius: 6px; background: #8882; margin: .5rem 0; }
-  .ok { color: #1a7f37; } .bad { color: #c62828; } .muted { opacity: .65; }
-  header { display: flex; justify-content: space-between; align-items: center; }
-</style></head><body>
-{% for m in get_flashed_messages() %}<div class="flash">{{ m }}</div>{% endfor %}
-{{ body|safe }}
-</body></html>"""
-
-LOGIN = """<h1>Fax</h1>
-<form class="card" method="post">
-  <input type="hidden" name="csrf" value="{{ csrf_token() }}">
-  <label>Password <input type="password" name="password" autofocus required></label>
-  <button>Sign in</button>
-</form>"""
-
-HOME = """<header><h1>Fax <span class="muted">{{ from_number }}</span></h1>
-<form method="post" action="{{ url_for('logout') }}">
-  <input type="hidden" name="csrf" value="{{ csrf_token() }}"><button>Sign out</button></form></header>
-
-<h2>Send a fax</h2>
-<form class="card" method="post" action="{{ url_for('send') }}" enctype="multipart/form-data">
-  <input type="hidden" name="csrf" value="{{ csrf_token() }}">
-  <label>To (with country code, e.g. +13125550123)
-    <input name="to" required placeholder="+1..." inputmode="tel"></label>
-  <label>Document (PDF, TIFF, JPG, PNG, DOC, DOCX, RTF or TXT, up to 20 MB)
-    <input type="file" name="document" required></label>
-  <button>Send fax</button>
-</form>
-
-<h2>History</h2>
-{% if faxes %}
-<table><tr><th>When (UTC)</th><th></th><th>From</th><th>To</th><th>Status</th><th>Pages</th><th>File</th></tr>
-{% for f in faxes %}<tr>
-  <td>{{ f.created_at }}</td>
-  <td>{{ 'Received' if f.direction == 'inbound' else 'Sent' }}</td>
-  <td>{{ f.from_number or '' }}</td><td>{{ f.to_number or '' }}</td>
-  <td class="{{ 'ok' if f.status in ('delivered', 'received') else 'bad' if f.status == 'failed' else '' }}">
-    {{ f.status }}{% if f.failure_reason %} ({{ f.failure_reason }}){% endif %}</td>
-  <td>{{ f.page_count or '' }}</td>
-  <td>{% if f.file_path %}<a href="{{ url_for('fax_file', fax_id=f.id) }}">Open</a>{% endif %}</td>
-</tr>{% endfor %}</table>
-<p class="muted">Statuses update as Telnyx reports them. Reload to refresh.</p>
-{% else %}<p class="muted">No faxes yet.</p>{% endif %}"""
-
-
-def page(body_template, **ctx):
-    body = render_template_string(body_template, **ctx)
-    return render_template_string(LAYOUT, body=body)
-
-
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        check_csrf()
+        if not csrf_ok():
+            abort(400, "Invalid form token, reload the page and try again.")
         if hmac.compare_digest(request.form.get("password", "").encode(), APP_PASSWORD.encode()):
             session.clear()
             session["auth"] = True
             session.permanent = True
             return redirect(url_for("home"))
         time.sleep(1.5)  # slow down guessing
-        flash("Wrong password.")
-    return page(LOGIN)
+        flash("That password is not right.")
+    return render_template("login.html")
 
 
 @app.post("/logout")
 def logout():
-    check_csrf()
+    if not csrf_ok():
+        abort(400)
     session.clear()
     return redirect(url_for("login"))
 
@@ -231,12 +240,158 @@ def logout():
 @app.get("/")
 @login_required
 def home():
-    faxes = db().execute("SELECT * FROM faxes ORDER BY created_at DESC LIMIT 200").fetchall()
-    return page(HOME, faxes=faxes, from_number=FROM_NUMBER)
+    return render_template("index.html", from_number=FROM_NUMBER)
 
+
+# ---------- monitoring ----------
+
+_telnyx_cache = {"at": 0.0, "item": None}
+
+
+def telnyx_health():
+    """Check the API key and read the account balance. Cached so polling stays cheap."""
+    cached = _telnyx_cache["item"]
+    ttl = 120 if cached and cached["state"] == "good" else 30
+    if cached and time.time() - _telnyx_cache["at"] < ttl:
+        return cached
+    item = {"key": "telnyx", "label": "Telnyx connection"}
+    try:
+        resp = requests.get(f"{TELNYX_API}/balance", headers={"Authorization": f"Bearer {API_KEY}"}, timeout=8)
+        if resp.status_code == 200:
+            data = resp.json().get("data") or {}
+            item.update(state="good", text="Connected")
+            try:
+                amount = float(data.get("available_credit") or data.get("balance"))
+                symbol = "$" if data.get("currency", "USD") == "USD" else f"{data.get('currency')} "
+                if amount < 2:
+                    item.update(state="warning", text=f"Balance low: {symbol}{amount:,.2f}. Add funds in Telnyx.")
+                else:
+                    item["text"] = f"Connected. Balance {symbol}{amount:,.2f}"
+            except (TypeError, ValueError):
+                pass
+        elif resp.status_code in (401, 403):
+            item.update(state="critical", text="Telnyx rejected the API key. Check TELNYX_API_KEY.")
+        else:
+            item.update(state="warning", text=f"Telnyx answered with error {resp.status_code}.")
+    except (requests.RequestException, ValueError):
+        item.update(state="critical", text="Cannot reach Telnyx from this server.")
+    _telnyx_cache.update(at=time.time(), item=item)
+    return item
+
+
+def health():
+    conn = db()
+    items = [telnyx_health()]
+
+    hook = {"key": "webhooks", "label": "Status updates"}
+    last = conn.execute("SELECT MAX(occurred_at) FROM events WHERE event_type LIKE 'fax.%'").fetchone()[0]
+    stuck = conn.execute(
+        "SELECT COUNT(*) FROM faxes f WHERE direction = 'outbound' AND status NOT IN ('delivered', 'failed')"
+        " AND created_at < ? AND created_at > ? AND NOT EXISTS"
+        " (SELECT 1 FROM events e WHERE e.fax_id = f.id AND e.event_type LIKE 'fax.%')",
+        (now(-180), now(-86400)),
+    ).fetchone()[0]
+    if not PUBLIC_KEY:
+        hook.update(state="critical", text="Off: TELNYX_PUBLIC_KEY is missing, so statuses and incoming faxes cannot arrive.")
+    elif stuck:
+        hook.update(state="warning", text="Not arriving. Check the webhook URL in your Telnyx fax application.")
+    elif last:
+        hook.update(state="good", text="Working. Last update", at=iso(last))
+    else:
+        hook.update(state="off", text="Waiting for the first fax.")
+    items.append(hook)
+
+    if SMTP_HOST and NOTIFY_EMAIL:
+        items.append({"key": "email", "label": "Email notifications", "state": "good", "text": f"On, to {NOTIFY_EMAIL}"})
+    else:
+        items.append({"key": "email", "label": "Email notifications", "state": "off",
+                      "text": "Off. Add SMTP settings to turn on."})
+
+    free_gb = shutil.disk_usage(DATA_DIR).free / 1024 ** 3
+    items.append({"key": "storage", "label": "Storage",
+                  "state": "good" if free_gb >= 1 else "warning",
+                  "text": f"{free_gb:.1f} GB free" + ("" if free_gb >= 1 else ". Running low.")})
+
+    worst = "good"
+    for item in items:
+        if item["state"] == "critical":
+            worst = "critical"
+        elif item["state"] == "warning" and worst != "critical":
+            worst = "warning"
+    return {"overall": worst, "items": items}
+
+
+def stats():
+    rows = db().execute(
+        "SELECT direction, status, COUNT(*) AS n, COALESCE(SUM(page_count), 0) AS pages"
+        " FROM faxes WHERE created_at >= ? GROUP BY direction, status",
+        (now(-30 * 86400),),
+    ).fetchall()
+    out = {"sent": 0, "delivered": 0, "failed": 0, "in_progress": 0, "received": 0, "pages": 0}
+    for row in rows:
+        out["pages"] += row["pages"]
+        if row["direction"] == "inbound":
+            if row["status"] == "received":
+                out["received"] += row["n"]
+            continue
+        out["sent"] += row["n"]
+        if row["status"] == "delivered":
+            out["delivered"] += row["n"]
+        elif row["status"] == "failed":
+            out["failed"] += row["n"]
+        else:
+            out["in_progress"] += row["n"]
+    finished = out["delivered"] + out["failed"]
+    out["success_rate"] = round(100 * out["delivered"] / finished) if finished else None
+    return out
+
+
+def fax_dict(row):
+    reason = row["failure_reason"]
+    return {
+        "id": row["id"],
+        "direction": row["direction"],
+        "from": row["from_number"],
+        "to": row["to_number"],
+        "status": row["status"] or "queued",
+        "pages": row["page_count"],
+        "failure_reason": reason,
+        "failure_text": FAILURE_TEXT.get(reason, reason.replace("_", " ").capitalize() + "." if reason else None),
+        "filename": row["filename"],
+        "has_file": bool(row["file_path"]),
+        "created_at": iso(row["created_at"]),
+        "updated_at": iso(row["updated_at"]),
+    }
+
+
+@app.get("/api/overview")
+@login_required
+def api_overview():
+    rows = db().execute("SELECT * FROM faxes ORDER BY created_at DESC LIMIT 300").fetchall()
+    return jsonify(faxes=[fax_dict(r) for r in rows], stats=stats(), health=health())
+
+
+@app.get("/api/fax/<fax_id>")
+@login_required
+def api_fax(fax_id):
+    row = db().execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
+    if not row:
+        return jsonify(error="Not found"), 404
+    events = db().execute(
+        "SELECT event_type, detail, occurred_at FROM events WHERE fax_id = ? ORDER BY id", (fax_id,)
+    ).fetchall()
+    return jsonify(
+        fax=fax_dict(row),
+        events=[{"type": e["event_type"], "detail": e["detail"], "at": iso(e["occurred_at"])} for e in events],
+    )
+
+
+# ---------- sending ----------
 
 def normalize_number(raw):
     number = re.sub(r"[\s\-().]", "", raw or "")
+    if number and not number.startswith("+") and number.isdigit():
+        number = f"+{DEFAULT_COUNTRY_CODE}{number}" if len(number) == 10 else f"+{number}"
     return number if re.fullmatch(r"\+[1-9]\d{6,14}", number) else None
 
 
@@ -269,29 +424,29 @@ def media(name):
     return send_file(path)
 
 
-@app.post("/send")
+@app.post("/api/send")
 @login_required
-def send():
-    check_csrf()
+def api_send():
+    if not csrf_ok():
+        return jsonify(error="This page is out of date. Reload it and try again."), 400
     to = normalize_number(request.form.get("to"))
     upload = request.files.get("document")
     if not to:
-        flash("Enter the fax number with a + and country code, e.g. +13125550123.")
-        return redirect(url_for("home"))
-    ext = upload.filename.rsplit(".", 1)[-1].lower() if upload and "." in upload.filename else ""
+        return jsonify(error="That fax number does not look right. Include the area code, e.g. (312) 555-0123."), 400
+    if not upload or not upload.filename:
+        return jsonify(error="Choose a document to send."), 400
+    ext = upload.filename.rsplit(".", 1)[-1].lower() if "." in upload.filename else ""
     if ext not in ALLOWED_EXT:
-        flash("Unsupported file type.")
-        return redirect(url_for("home"))
+        return jsonify(error="That file type cannot be faxed. Use a PDF, image or Word document."), 400
 
     local_path = DATA_DIR / "sent" / f"{uuid.uuid4().hex}.{ext}"
     upload.save(local_path)
 
     try:
         resp = telnyx_send(local_path, to)
-    except requests.RequestException as exc:
+    except requests.RequestException:
         local_path.unlink(missing_ok=True)
-        flash(f"Could not reach Telnyx: {exc}")
-        return redirect(url_for("home"))
+        return jsonify(error="Could not reach Telnyx. Check the server's internet connection and try again."), 502
 
     if resp.status_code >= 300:
         local_path.unlink(missing_ok=True)
@@ -299,30 +454,32 @@ def send():
             detail = "; ".join(e.get("detail") or e.get("title", "") for e in resp.json()["errors"])
         except Exception:
             detail = resp.text[:300]
-        flash(f"Telnyx rejected the fax ({resp.status_code}): {detail}")
-        return redirect(url_for("home"))
+        return jsonify(error=f"Telnyx did not accept the fax: {detail}"), 502
 
     fax = resp.json()["data"]
-    db().execute(
-        "INSERT OR REPLACE INTO faxes (id, direction, from_number, to_number, status, file_path, created_at, updated_at)"
-        " VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?)",
-        (fax["id"], FROM_NUMBER, to, fax.get("status", "queued"), str(local_path), now(), now()),
+    conn = db()
+    conn.execute(
+        "INSERT OR REPLACE INTO faxes (id, direction, from_number, to_number, status, file_path, filename,"
+        " created_at, updated_at) VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, ?)",
+        (fax["id"], FROM_NUMBER, to, fax.get("status", "queued"), str(local_path),
+         Path(upload.filename).name[:200], now(), now()),
     )
-    db().commit()
-    flash(f"Fax to {to} queued.")
-    return redirect(url_for("home"))
+    add_event(conn, fax["id"], "app.submitted")
+    conn.commit()
+    row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax["id"],)).fetchone()
+    return jsonify(fax=fax_dict(row))
 
 
 @app.get("/fax/<fax_id>/file")
 @login_required
 def fax_file(fax_id):
-    row = db().execute("SELECT file_path FROM faxes WHERE id = ?", (fax_id,)).fetchone()
+    row = db().execute("SELECT file_path, filename FROM faxes WHERE id = ?", (fax_id,)).fetchone()
     if not row or not row["file_path"]:
         abort(404)
     path = Path(row["file_path"]).resolve()
     if DATA_DIR not in path.parents or not path.is_file():
         abort(404)
-    return send_file(path)
+    return send_file(path, download_name=row["filename"] or path.name)
 
 
 # ---------- email notifications ----------
@@ -372,7 +529,8 @@ def notify(event, direction, p, attachment=None):
         send_email(f"Fax received from {sender}",
                    f"A fax from {sender} arrived on {recipient}.\n{page_text}", attachment)
     elif event == "fax.failed":
-        reason = p.get("failure_reason") or "no reason given"
+        code = p.get("failure_reason")
+        reason = FAILURE_TEXT.get(code) or code or "no reason given"
         if direction == "inbound":
             send_email(f"Incoming fax from {sender} failed",
                        f"A fax from {sender} could not be received.\nReason: {reason}\n")
@@ -414,17 +572,22 @@ def telnyx_webhook():
     if not PUBLIC_KEY:
         abort(503, "TELNYX_PUBLIC_KEY is not configured")
     if not verify_telnyx_signature():
+        app.logger.warning("Rejected a webhook with a bad or missing signature")
         abort(403)
 
     body = request.get_json(silent=True) or {}
     data = body.get("data", body)
     event = data.get("event_type", "")
+    event_id = data.get("id")
     p = data.get("payload") or {}
     fax_id = p.get("fax_id")
     if not event.startswith("fax.") or not fax_id or not re.fullmatch(r"[0-9a-fA-F\-]{8,64}", fax_id):
         return "", 200
 
     conn = db()
+    if event_id and conn.execute("SELECT 1 FROM events WHERE event_id = ?", (event_id,)).fetchone():
+        return "", 200  # Telnyx repeated a webhook we already handled
+
     row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
     is_new = row is None
     if is_new:
@@ -449,14 +612,16 @@ def telnyx_webhook():
         try:
             # The link is short-lived, so fetch the PDF right away.
             downloaded = download_received(fax_id, p["media_url"])
-            conn.execute("UPDATE faxes SET file_path = ? WHERE id = ?", (downloaded, fax_id))
+            conn.execute("UPDATE faxes SET file_path = ?, filename = ? WHERE id = ?",
+                         (downloaded, "received-fax.pdf", fax_id))
         except requests.RequestException:
             conn.commit()
             abort(500)  # Telnyx will retry the webhook
 
+    add_event(conn, fax_id, event, p.get("failure_reason"), event_id)
     conn.commit()
 
-    # Email once per outcome: Telnyx can repeat a webhook, so skip ones already recorded.
+    # Email once per outcome: skip repeats of an outcome already recorded.
     if event == "fax.received":
         if downloaded:
             notify(event, row["direction"], p, downloaded)
