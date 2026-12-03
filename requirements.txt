@@ -1,0 +1,4 @@
+Flask>=3.0
+requests>=2.31
+PyNaCl>=1.5
+gunicorn>=22.0

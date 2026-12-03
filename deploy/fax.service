@@ -1,0 +1,17 @@
+[Unit]
+Description=Personal fax tool
+After=network.target
+
+[Service]
+User=fax
+WorkingDirectory=/opt/fax-app
+EnvironmentFile=/opt/fax-app/.env
+ExecStart=/opt/fax-app/venv/bin/gunicorn --workers 2 --timeout 180 --bind 127.0.0.1:8000 app:app
+Restart=on-failure
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/fax-app/data
+
+[Install]
+WantedBy=multi-user.target

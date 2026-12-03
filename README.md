@@ -1,0 +1,55 @@
+# Personal fax tool
+
+A small one-user web app for sending and receiving faxes through [Telnyx](https://telnyx.com).
+Sign in, upload a document, type a fax number, send. Incoming faxes show up in the history as PDFs.
+
+## 1. Telnyx setup (once)
+
+1. Create a Telnyx account and add a little credit.
+2. **Programmable Fax > Add New App.** Set the webhook URL to `https://YOUR-DOMAIN/webhooks/telnyx`. Note the app's ID.
+3. **Numbers:** buy a fax-capable number and assign it to that fax app.
+4. **Outbound Voice Profiles:** create one and add the fax app to it (needed for sending).
+5. **API Keys:** create a V2 API key, and copy the **Public Key** shown on the same page.
+
+## 2. Install on the VPS (Debian/Ubuntu)
+
+Point a domain or subdomain (e.g. `fax.example.com`) at the VPS first. HTTPS is required.
+
+```bash
+sudo apt update && sudo apt install -y python3-venv caddy
+sudo useradd --system --home /opt/fax-app --shell /usr/sbin/nologin fax
+sudo mkdir -p /opt/fax-app/data
+# copy app.py, requirements.txt, .env.example and deploy/ into /opt/fax-app, then:
+cd /opt/fax-app
+sudo python3 -m venv venv
+sudo venv/bin/pip install -r requirements.txt
+sudo cp .env.example .env && sudo nano .env      # fill in every value
+sudo chown -R fax:fax /opt/fax-app && sudo chmod 600 .env
+sudo cp deploy/fax.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now fax
+```
+
+Then edit `deploy/Caddyfile` with your domain and:
+
+```bash
+sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
+sudo systemctl reload caddy
+```
+
+Open `https://YOUR-DOMAIN` and sign in with `APP_PASSWORD`.
+
+## 3. Check it works
+
+- `sudo systemctl status fax` and `journalctl -u fax -f` show the app's log.
+- Send a test fax to a number you control, or to a free fax test service.
+- The status in History should move from `queued` to `delivered`. If it stays at `queued`, the
+  webhook is not reaching the app: check the webhook URL in the Telnyx fax app and that
+  `TELNYX_PUBLIC_KEY` is set.
+
+## Notes
+
+- Faxes are stored in `DATA_DIR` (`sent/`, `received/`, and `faxes.db`). Back that folder up if the faxes matter.
+- Upload limit is 20 MB per fax (Telnyx's limit for direct uploads).
+- The webhook rejects anything not signed by Telnyx. Everything else requires the password.
+- Already running nginx instead of Caddy? Proxy your HTTPS site to `127.0.0.1:8000`, pass
+  `X-Forwarded-For` and `X-Forwarded-Proto`, and set `client_max_body_size 25m;`.
