@@ -4,6 +4,7 @@ One-user web app. Run behind an HTTPS reverse proxy (see README.md).
 """
 import base64
 import hmac
+import mimetypes
 import os
 import re
 import secrets
@@ -51,6 +52,10 @@ SMTP_PASSWORD = env("SMTP_PASSWORD", "")
 SMTP_FROM = env("SMTP_FROM", "") or SMTP_USER
 NOTIFY_EMAIL = env("NOTIFY_EMAIL", "") or SMTP_USER
 MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+
+# Public address of this app, e.g. https://fax.example.com. Optional: worked out from the request if empty.
+PUBLIC_URL = env("PUBLIC_URL", "")
+MEDIA_LINK_SECS = 3600
 
 (DATA_DIR / "sent").mkdir(parents=True, exist_ok=True)
 (DATA_DIR / "received").mkdir(parents=True, exist_ok=True)
@@ -235,6 +240,35 @@ def normalize_number(raw):
     return number if re.fullmatch(r"\+[1-9]\d{6,14}", number) else None
 
 
+def telnyx_send(local_path, to):
+    headers = {"Authorization": f"Bearer {API_KEY}"}
+    fields = {"connection_id": CONNECTION_ID, "to": to, "from": FROM_NUMBER}
+    mime = mimetypes.guess_type(local_path.name)[0] or "application/octet-stream"
+    with open(local_path, "rb") as fh:
+        resp = requests.post(f"{TELNYX_API}/faxes", headers=headers, data=fields,
+                             files={"contents": (local_path.name, fh, mime)}, timeout=120)
+    if resp.status_code != 422:
+        return resp
+    # Direct upload refused: let Telnyx fetch the document from a short-lived link instead.
+    app.logger.warning("Telnyx refused the direct upload (%s), retrying with a link", resp.text[:300])
+    base = PUBLIC_URL or request.url_root
+    media_url = base.rstrip("/") + url_for("media", name=local_path.name)
+    return requests.post(f"{TELNYX_API}/faxes", headers=headers,
+                         json={**fields, "media_url": media_url}, timeout=60)
+
+
+@app.get("/media/<name>")
+def media(name):
+    """Temporary link Telnyx uses to fetch an outgoing document. The name is a random,
+    unguessable ID and the link stops working after MEDIA_LINK_SECS."""
+    if not re.fullmatch(r"[0-9a-f]{32}\.[a-z]{2,4}", name):
+        abort(404)
+    path = DATA_DIR / "sent" / name
+    if not path.is_file() or time.time() - path.stat().st_mtime > MEDIA_LINK_SECS:
+        abort(404)
+    return send_file(path)
+
+
 @app.post("/send")
 @login_required
 def send():
@@ -253,14 +287,7 @@ def send():
     upload.save(local_path)
 
     try:
-        with open(local_path, "rb") as fh:
-            resp = requests.post(
-                f"{TELNYX_API}/faxes",
-                headers={"Authorization": f"Bearer {API_KEY}"},
-                data={"connection_id": CONNECTION_ID, "to": to, "from": FROM_NUMBER},
-                files={"contents": (f"document.{ext}", fh)},
-                timeout=120,
-            )
+        resp = telnyx_send(local_path, to)
     except requests.RequestException as exc:
         local_path.unlink(missing_ok=True)
         flash(f"Could not reach Telnyx: {exc}")
