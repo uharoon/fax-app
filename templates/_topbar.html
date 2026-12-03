@@ -1,0 +1,25 @@
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="{{ url_for('home') }}">
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9V3h12v6"/><rect x="3" y="9" width="18" height="9" rx="2"/><path d="M7 14h10v7H7z"/></svg>
+      </span>
+      <span>Fax</span>
+      <span class="number-pill" title="Your fax number">{{ me.fax_number | pretty if me.fax_number else 'Send only' }}</span>
+    </a>
+    <div class="topbar-right">
+      {% if show_health %}
+      <span class="health-pill" id="health-pill" data-state="off"><span class="dot"></span><span id="health-pill-text">Checking…</span></span>
+      {% endif %}
+      <nav class="nav" aria-label="Main">
+        {% if active != 'home' %}<a class="btn btn-ghost" href="{{ url_for('home') }}">Faxes</a>{% endif %}
+        {% if me.is_admin %}<a class="btn btn-ghost{% if active == 'admin' %} current{% endif %}" href="{{ url_for('admin') }}">People</a>{% endif %}
+        <a class="btn btn-ghost{% if active == 'account' %} current{% endif %}" href="{{ url_for('account') }}" title="Signed in as {{ me.username }}">Account</a>
+      </nav>
+      <form method="post" action="{{ url_for('logout') }}">
+        <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+        <button class="btn btn-ghost">Sign out</button>
+      </form>
+    </div>
+  </div>
+</header>

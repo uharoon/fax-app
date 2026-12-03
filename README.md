@@ -1,6 +1,6 @@
 # Personal fax tool
 
-A small one-user web app for sending and receiving faxes through [Telnyx](https://telnyx.com).
+A small private web app for sending and receiving faxes through [Telnyx](https://telnyx.com), for you and people you invite.
 Sign in, upload a document, type a fax number, send. Incoming faxes show up in the history as PDFs.
 
 ## 1. Telnyx setup (once)
@@ -36,7 +36,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile
 sudo systemctl reload caddy
 ```
 
-Open `https://YOUR-DOMAIN` and sign in with `APP_PASSWORD`.
+Open `https://YOUR-DOMAIN` and sign in as `admin` with `APP_PASSWORD`.
 
 ## 3. Check it works
 
@@ -54,6 +54,26 @@ Open `https://YOUR-DOMAIN` and sign in with `APP_PASSWORD`.
 - **Last 30 days:** counts of sent, delivered, failed and received faxes, and pages.
 - **Activity:** every fax, updating live. Filter by In progress, Sent, Received or Failed, or search by
   number or file name. Click a fax for its step-by-step history, the reason for a failure, and the document.
+
+## People and privacy
+
+Accounts are by invitation only; there is no public sign-up.
+
+- **First sign-in:** name `admin` (or `ADMIN_USERNAME`) with the `APP_PASSWORD` from `.env`. Change it under Account.
+- **Adding someone:** open **People**, enter a name and a starting password, and tell them both.
+  They change the password under Account.
+- **What each person sees:** only their own faxes, documents and statistics. The People page shows the
+  administrator how many faxes and pages each person used, never the faxes themselves.
+- **Receiving:** an incoming fax goes to whoever owns the number it was sent to. To let someone receive,
+  buy another number in Telnyx, assign it to the same fax application, and enter it for them under People.
+  Someone without a number can only send; their faxes go out from the shared number, so any reply
+  arrives in the administrator's account.
+- **Limits:** set pages per month per person to cap what they can send on your Telnyx balance.
+- **Removing someone:** "Can sign in" switches access off and keeps their data; "Delete person" also
+  deletes all their faxes and documents.
+
+Be honest with the people you invite: the documents are stored unencrypted on this server, so whoever
+administers the server can technically read the files, and Telnyx handles every fax in transit.
 
 ## Updating
 
@@ -75,6 +95,6 @@ For Gmail use `smtp.gmail.com`, port `587`, and an app password. If no email arr
 
 - Faxes are stored in `DATA_DIR` (`sent/`, `received/`, and `faxes.db`). Back that folder up if the faxes matter.
 - Upload limit is 20 MB per fax (Telnyx's limit for direct uploads).
-- The webhook rejects anything not signed by Telnyx. Everything else requires the password.
+- The webhook rejects anything not signed by Telnyx. Everything else requires signing in.
 - Already running nginx instead of Caddy? Proxy your HTTPS site to `127.0.0.1:8000`, pass
   `X-Forwarded-For` and `X-Forwarded-Proto`, and set `client_max_body_size 25m;`.

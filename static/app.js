@@ -394,7 +394,5 @@
   });
 
   // ---------- start ----------
-  const mine = $("my-number");
-  mine.textContent = prettyNumber(mine.dataset.number);
   refresh();
 })();

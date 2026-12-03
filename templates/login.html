@@ -15,15 +15,20 @@
       <span>Fax</span>
     </div>
     <p class="muted">Sign in to send and receive faxes.</p>
-    {% for m in get_flashed_messages() %}<div class="alert" role="alert">{{ m }}</div>{% endfor %}
+    {% for category, m in get_flashed_messages(with_categories=true) %}<div class="{{ 'notice' if category == 'ok' else 'alert' }}" role="alert">{{ m }}</div>{% endfor %}
     <form method="post" class="stack">
       <input type="hidden" name="csrf" value="{{ csrf_token() }}">
       <label class="field">
+        <span>Name</span>
+        <input type="text" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" autofocus required>
+      </label>
+      <label class="field">
         <span>Password</span>
-        <input type="password" name="password" autocomplete="current-password" autofocus required>
+        <input type="password" name="password" autocomplete="current-password" required>
       </label>
       <button class="btn btn-primary btn-block">Sign in</button>
     </form>
+    <p class="muted small">Accounts are by invitation. Ask the person who runs this service if you need one.</p>
   </main>
 </body>
 </html>

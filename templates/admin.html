@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>People · Fax</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=asset_version) }}">
+</head>
+<body>
+  {% with active = 'admin', show_health = false %}{% include '_topbar.html' %}{% endwith %}
+  <main class="page page-narrow">
+    <div>
+      <h1>People</h1>
+      <p class="muted">Add the people who may use this service. You see how much each person sends, never their faxes or documents.</p>
+    </div>
+    {% for category, m in get_flashed_messages(with_categories=true) %}<div class="{{ 'notice' if category == 'ok' else 'alert' }}" role="alert">{{ m }}</div>{% endfor %}
+
+    <section class="card card-flush">
+      <ul class="people">
+        {% for p in people %}
+        <li>
+          <details>
+            <summary>
+              <span class="avatar" aria-hidden="true">{{ p.username[0] | upper }}</span>
+              <span class="person-main">
+                <strong>{{ p.username }}</strong>
+                {% if p.is_admin %}<span class="tag">Administrator</span>{% endif %}
+                {% if not p.active %}<span class="tag tag-off">Disabled</span>{% endif %}
+                <small>{{ p.fax_number | pretty if p.fax_number else 'Send only' }}</small>
+              </span>
+              <span class="person-usage">
+                <strong>{{ p.pages_month }}{% if p.monthly_page_limit is not none %} / {{ p.monthly_page_limit }}{% endif %}</strong>
+                <small>pages this month</small>
+              </span>
+              <span class="chev" aria-hidden="true">Edit</span>
+            </summary>
+            <div class="person-edit">
+              <p class="muted small">This month: {{ p.sent_month }} sent, {{ p.received_month }} received. Joined {{ p.created_at[:10] }}.</p>
+              <form method="post" action="{{ url_for('admin_update', user_id=p.id) }}" class="form-grid">
+                <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+                <label class="field"><span>Their fax number</span>
+                  <input type="tel" name="fax_number" value="{{ p.fax_number or '' }}" placeholder="None: send only">
+                  <small class="hint">Buy it in Telnyx and assign it to the fax application first.</small></label>
+                <label class="field"><span>Notification email</span>
+                  <input type="email" name="notify_email" value="{{ p.notify_email or '' }}" placeholder="None"></label>
+                <label class="field"><span>Pages per month</span>
+                  <input type="number" name="monthly_page_limit" min="0" value="{{ p.monthly_page_limit if p.monthly_page_limit is not none else '' }}" placeholder="No limit"></label>
+                <label class="field"><span>Set a new password</span>
+                  <input type="password" name="password" autocomplete="new-password" placeholder="Leave empty to keep"></label>
+                {% if p.id != me.id %}
+                <label class="check"><input type="checkbox" name="active" value="1" {% if p.active %}checked{% endif %}> Can sign in</label>
+                {% else %}
+                <input type="hidden" name="active" value="1">
+                {% endif %}
+                <div class="form-actions"><button class="btn btn-primary">Save changes</button></div>
+              </form>
+              {% if p.id != me.id %}
+              <form method="post" action="{{ url_for('admin_delete', user_id=p.id) }}" class="danger-zone"
+                    onsubmit="return confirm('Delete {{ p.username }} and all of their faxes and documents? This cannot be undone.');">
+                <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+                <span class="muted small">Deleting removes this person and every fax and document they have here.</span>
+                <button class="btn btn-danger btn-small">Delete person</button>
+              </form>
+              {% endif %}
+            </div>
+          </details>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Add a person</h2>
+      <form method="post" action="{{ url_for('admin_create') }}" class="form-grid">
+        <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+        <label class="field"><span>Name</span>
+          <input type="text" name="username" autocomplete="off" autocapitalize="none" spellcheck="false" required>
+          <small class="hint">What they type to sign in.</small></label>
+        <label class="field"><span>Starting password</span>
+          <input type="text" name="password" autocomplete="off" minlength="{{ min_password }}" required>
+          <small class="hint">At least {{ min_password }} characters. They can change it under Account.</small></label>
+        <label class="field"><span>Their fax number (optional)</span>
+          <input type="tel" name="fax_number" placeholder="None: send only">
+          <small class="hint">Needed to receive. Without one they send from {{ shared_number | pretty }}, and replies come to you.</small></label>
+        <label class="field"><span>Notification email (optional)</span>
+          <input type="email" name="notify_email"></label>
+        <label class="field"><span>Pages per month (optional)</span>
+          <input type="number" name="monthly_page_limit" min="0" placeholder="No limit"></label>
+        <div class="form-actions"><button class="btn btn-primary">Add person</button></div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

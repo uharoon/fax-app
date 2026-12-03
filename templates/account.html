@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Account · Fax</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css', v=asset_version) }}">
+</head>
+<body>
+  {% with active = 'account', show_health = false %}{% include '_topbar.html' %}{% endwith %}
+  <main class="page page-narrow">
+    <div>
+      <h1>Your account</h1>
+      <p class="muted">Signed in as <strong>{{ me.username }}</strong>. Only you can see your faxes and documents here.</p>
+    </div>
+    {% for category, m in get_flashed_messages(with_categories=true) %}<div class="{{ 'notice' if category == 'ok' else 'alert' }}" role="alert">{{ m }}</div>{% endfor %}
+
+    <section class="card">
+      <h2>Your fax number</h2>
+      {% if me.fax_number %}
+      <p>{{ me.fax_number | pretty }}. Faxes sent to this number arrive in your account only.</p>
+      {% else %}
+      <p>You can send faxes, but you have no number of your own. Replies to your faxes go to the administrator, not to you. Ask them for a number if you need to receive.</p>
+      {% endif %}
+      {% if me.monthly_page_limit is not none %}<p class="muted">Your allowance is {{ me.monthly_page_limit }} pages a month.</p>{% endif %}
+    </section>
+
+    <section class="card">
+      <h2>Email notifications</h2>
+      {% if email_available %}
+      <form method="post" action="{{ url_for('account_email') }}" class="stack">
+        <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+        <label class="field">
+          <span>Email address</span>
+          <input type="email" name="email" value="{{ me.notify_email or '' }}" placeholder="you@example.com" autocomplete="email">
+          <small class="hint">Get an email when a fax is delivered, fails or arrives. Leave empty to turn off.</small>
+        </label>
+        <div><button class="btn btn-primary">Save email</button></div>
+      </form>
+      {% else %}
+      <p class="muted">Email notifications are not set up on this server.</p>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <h2>Change password</h2>
+      <form method="post" action="{{ url_for('account_password') }}" class="stack">
+        <input type="hidden" name="csrf" value="{{ csrf_token() }}">
+        <label class="field"><span>Current password</span><input type="password" name="current" autocomplete="current-password" required></label>
+        <label class="field"><span>New password</span><input type="password" name="new" autocomplete="new-password" minlength="10" required>
+          <small class="hint">At least 10 characters.</small></label>
+        <label class="field"><span>New password again</span><input type="password" name="confirm" autocomplete="new-password" minlength="10" required></label>
+        <div><button class="btn btn-primary">Change password</button></div>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

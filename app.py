@@ -1,6 +1,7 @@
-"""Personal fax tool: send and receive faxes through the Telnyx Programmable Fax API.
+"""Private fax tool: send and receive faxes through the Telnyx Programmable Fax API.
 
-One-user web app. Run behind an HTTPS reverse proxy (see README.md).
+Invite-only accounts. Each person sees only their own faxes. Run behind an HTTPS
+reverse proxy (see README.md).
 """
 import base64
 import hmac
@@ -24,11 +25,14 @@ from flask import (Flask, abort, flash, g, jsonify, redirect, render_template,
 from nacl.exceptions import BadSignatureError
 from nacl.signing import VerifyKey
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.security import check_password_hash, generate_password_hash
 
 TELNYX_API = "https://api.telnyx.com/v2"
 ALLOWED_EXT = {"pdf", "tif", "tiff", "jpg", "jpeg", "png", "doc", "docx", "rtf", "txt"}
 FINAL_STATUSES = {"delivered", "failed", "received"}
 WEBHOOK_TOLERANCE_SECS = 300
+PW_METHOD = "pbkdf2:sha256:600000"
+MIN_PASSWORD = 10
 
 FAILURE_TEXT = {
     "user_busy": "The line was busy.",
@@ -47,7 +51,7 @@ FAILURE_TEXT = {
     "file_size_limit_exceeded": "The document is too large.",
     "page_count_limit_exceeded": "The document has too many pages.",
     "page_dimension_limit_exceeded": "A page in the document is too large.",
-    "unverified_origination_number": "Your Telnyx number is not allowed to send faxes yet.",
+    "unverified_origination_number": "The sending number is not allowed to send faxes yet.",
     "account_disabled": "The Telnyx account is disabled.",
     "connection_channel_limit_exceeded": "Too many faxes at once. Try again shortly.",
     "sender_call_dropped": "The call dropped while sending.",
@@ -68,7 +72,9 @@ API_KEY = env("TELNYX_API_KEY", required=True)
 CONNECTION_ID = env("TELNYX_CONNECTION_ID", required=True)
 FROM_NUMBER = env("TELNYX_FROM_NUMBER", required=True)
 PUBLIC_KEY = env("TELNYX_PUBLIC_KEY", "")
-APP_PASSWORD = env("APP_PASSWORD", required=True)
+# Only used once, to create the first (administrator) account.
+APP_PASSWORD = env("APP_PASSWORD", "")
+ADMIN_USERNAME = env("ADMIN_USERNAME", "admin")
 DATA_DIR = Path(env("DATA_DIR", "./data")).resolve()
 # Used when a fax number is typed without a + (10 digits become +<code><number>).
 DEFAULT_COUNTRY_CODE = env("DEFAULT_COUNTRY_CODE", "1")
@@ -90,6 +96,8 @@ MEDIA_LINK_SECS = 3600
 (DATA_DIR / "received").mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "faxes.db"
 ASSET_VERSION = str(int(time.time()))
+# Checked when a sign-in names an unknown user, so both cases take the same time.
+DUMMY_HASH = generate_password_hash(secrets.token_hex(16), method=PW_METHOD)
 
 app = Flask(__name__)
 app.secret_key = env("SECRET_KEY", required=True)
@@ -108,6 +116,8 @@ def security_headers(resp):
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("X-Frame-Options", "DENY")
     resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.path.startswith(("/api/", "/fax/", "/admin", "/account")):
+        resp.headers.setdefault("Cache-Control", "no-store")
     return resp
 
 
@@ -125,6 +135,28 @@ def close_db(_exc):
     conn = g.pop("db", None)
     if conn is not None:
         conn.close()
+
+
+def now(offset_secs=0):
+    moment = datetime.now(timezone.utc) + timedelta(seconds=offset_secs)
+    return moment.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def month_start():
+    return datetime.now(timezone.utc).strftime("%Y-%m-01 00:00:00")
+
+
+def iso(stamp):
+    return stamp.replace(" ", "T") + "Z" if stamp else None
+
+
+def add_column(conn, table, column, definition):
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in existing:
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+        except sqlite3.OperationalError:
+            pass  # another worker added it first
 
 
 def init_db():
@@ -154,26 +186,42 @@ def init_db():
         )"""
     )
     conn.execute("CREATE INDEX IF NOT EXISTS events_fax ON events (fax_id)")
-    columns = {row[1] for row in conn.execute("PRAGMA table_info(faxes)")}
-    if "filename" not in columns:
-        try:
-            conn.execute("ALTER TABLE faxes ADD COLUMN filename TEXT")
-        except sqlite3.OperationalError:
-            pass  # another worker added it first
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            is_admin INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 1,
+            fax_number TEXT,
+            notify_email TEXT,
+            monthly_page_limit INTEGER,
+            created_at TEXT NOT NULL
+        )"""
+    )
+    add_column(conn, "faxes", "filename", "TEXT")
+    add_column(conn, "faxes", "user_id", "INTEGER")
+    conn.execute("CREATE INDEX IF NOT EXISTS faxes_user ON faxes (user_id, created_at)")
+
+    # First run: create the administrator from APP_PASSWORD.
+    if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        if not APP_PASSWORD:
+            raise SystemExit("Set APP_PASSWORD in .env: it becomes the first administrator's password.")
+        conn.execute(
+            "INSERT OR IGNORE INTO users (username, password_hash, is_admin, fax_number, notify_email, created_at)"
+            " VALUES (?, ?, 1, ?, ?, ?)",
+            (ADMIN_USERNAME, generate_password_hash(APP_PASSWORD, method=PW_METHOD), FROM_NUMBER,
+             NOTIFY_EMAIL or None, now()),
+        )
+    # Faxes from before accounts existed belong to the administrator.
+    admin = conn.execute("SELECT id FROM users WHERE is_admin = 1 ORDER BY id LIMIT 1").fetchone()
+    if admin:
+        conn.execute("UPDATE faxes SET user_id = ? WHERE user_id IS NULL", (admin[0],))
     conn.commit()
     conn.close()
 
 
 init_db()
-
-
-def now(offset_secs=0):
-    moment = datetime.now(timezone.utc) + timedelta(seconds=offset_secs)
-    return moment.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def iso(stamp):
-    return stamp.replace(" ", "T") + "Z" if stamp else None
 
 
 def add_event(conn, fax_id, event_type, detail=None, event_id=None):
@@ -183,15 +231,51 @@ def add_event(conn, fax_id, event_type, detail=None, event_id=None):
     )
 
 
+def admin_id(conn):
+    row = conn.execute("SELECT id FROM users WHERE is_admin = 1 AND active = 1 ORDER BY id LIMIT 1").fetchone()
+    return row["id"] if row else None
+
+
 # ---------- auth / CSRF ----------
+
+def current_user():
+    """The signed-in person, or None. Sessions end when the account is disabled or its password changes."""
+    if "user" not in g:
+        g.user = None
+        uid = session.get("uid")
+        if uid:
+            row = db().execute("SELECT * FROM users WHERE id = ? AND active = 1", (uid,)).fetchone()
+            if row and session.get("pv") == row["password_hash"][-16:]:
+                g.user = row
+    return g.user
+
+
+def sign_in(row):
+    session.clear()
+    session["uid"] = row["id"]
+    session["pv"] = row["password_hash"][-16:]
+    session.permanent = True
+
 
 def login_required(view):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        if not session.get("auth"):
+        if not current_user():
             if request.path.startswith("/api/"):
                 return jsonify(error="Signed out"), 401
             return redirect(url_for("login"))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def admin_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        if not user:
+            return redirect(url_for("login"))
+        if not user["is_admin"]:
+            abort(403)
         return view(*args, **kwargs)
     return wrapped
 
@@ -207,32 +291,45 @@ def csrf_ok():
     return bool(sent) and hmac.compare_digest(sent, session.get("csrf", ""))
 
 
+def require_csrf():
+    if not csrf_ok():
+        abort(400, "This page is out of date. Go back, reload it and try again.")
+
+
+def pretty_number(number):
+    match = re.fullmatch(r"\+1(\d{3})(\d{3})(\d{4})", number or "")
+    return f"({match[1]}) {match[2]}-{match[3]}" if match else (number or "")
+
+
+app.jinja_env.filters["pretty"] = pretty_number
+
+
 @app.context_processor
 def template_globals():
-    return {"csrf_token": csrf_token, "asset_version": ASSET_VERSION}
+    return {"csrf_token": csrf_token, "asset_version": ASSET_VERSION, "me": current_user()}
 
 
-# ---------- pages ----------
+# ---------- sign in / out ----------
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "POST":
-        if not csrf_ok():
-            abort(400, "Invalid form token, reload the page and try again.")
-        if hmac.compare_digest(request.form.get("password", "").encode(), APP_PASSWORD.encode()):
-            session.clear()
-            session["auth"] = True
-            session.permanent = True
+        require_csrf()
+        username = request.form.get("username", "").strip()
+        password = request.form.get("password", "")
+        row = db().execute("SELECT * FROM users WHERE username = ? AND active = 1", (username,)).fetchone()
+        matches = check_password_hash(row["password_hash"] if row else DUMMY_HASH, password)
+        if row and matches:
+            sign_in(row)
             return redirect(url_for("home"))
         time.sleep(1.5)  # slow down guessing
-        flash("That password is not right.")
+        flash("That name and password do not match.", "error")
     return render_template("login.html")
 
 
 @app.post("/logout")
 def logout():
-    if not csrf_ok():
-        abort(400)
+    require_csrf()
     session.clear()
     return redirect(url_for("login"))
 
@@ -240,7 +337,181 @@ def logout():
 @app.get("/")
 @login_required
 def home():
-    return render_template("index.html", from_number=FROM_NUMBER)
+    return render_template("index.html", shared_number=FROM_NUMBER)
+
+
+# ---------- account (each person's own settings) ----------
+
+def clean_email(raw):
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", value) or len(value) > 200:
+        raise ValueError("That email address does not look right.")
+    return value
+
+
+@app.get("/account")
+@login_required
+def account():
+    return render_template("account.html", email_available=bool(SMTP_HOST and SMTP_FROM))
+
+
+@app.post("/account/password")
+@login_required
+def account_password():
+    require_csrf()
+    user = current_user()
+    new = request.form.get("new", "")
+    if not check_password_hash(user["password_hash"], request.form.get("current", "")):
+        time.sleep(1.5)
+        flash("Your current password is not right.", "error")
+    elif len(new) < MIN_PASSWORD:
+        flash(f"Choose a new password of at least {MIN_PASSWORD} characters.", "error")
+    elif new != request.form.get("confirm", ""):
+        flash("The two new passwords do not match.", "error")
+    else:
+        db().execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                     (generate_password_hash(new, method=PW_METHOD), user["id"]))
+        db().commit()
+        sign_in(db().execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone())
+        flash("Password changed. Other devices have been signed out.", "ok")
+    return redirect(url_for("account"))
+
+
+@app.post("/account/email")
+@login_required
+def account_email():
+    require_csrf()
+    try:
+        email = clean_email(request.form.get("email"))
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("account"))
+    db().execute("UPDATE users SET notify_email = ? WHERE id = ?", (email, current_user()["id"]))
+    db().commit()
+    flash("Email notifications turned off." if not email else f"Notifications will go to {email}.", "ok")
+    return redirect(url_for("account"))
+
+
+# ---------- admin (manage people; never their documents) ----------
+
+def parse_person_form(existing_id=None):
+    """Read the number, email and limit fields shared by the add and edit forms."""
+    number_raw = request.form.get("fax_number", "").strip()
+    number = None
+    if number_raw:
+        number = normalize_number(number_raw)
+        if not number:
+            raise ValueError("That fax number does not look right.")
+        clash = db().execute("SELECT id FROM users WHERE fax_number = ?", (number,)).fetchone()
+        if clash and clash["id"] != existing_id:
+            raise ValueError("Another person already has that fax number.")
+    email = clean_email(request.form.get("notify_email"))
+    limit_raw = request.form.get("monthly_page_limit", "").strip()
+    limit = None
+    if limit_raw:
+        if not limit_raw.isdigit() or int(limit_raw) > 100000:
+            raise ValueError("The monthly page limit must be a whole number, or empty for no limit.")
+        limit = int(limit_raw)
+    return number, email, limit
+
+
+@app.get("/admin")
+@admin_required
+def admin():
+    people = db().execute(
+        """SELECT u.*,
+                  (SELECT COUNT(*) FROM faxes f WHERE f.user_id = u.id AND f.direction = 'outbound'
+                      AND f.created_at >= :m) AS sent_month,
+                  (SELECT COALESCE(SUM(page_count), 0) FROM faxes f WHERE f.user_id = u.id
+                      AND f.direction = 'outbound' AND f.status = 'delivered' AND f.created_at >= :m) AS pages_month,
+                  (SELECT COUNT(*) FROM faxes f WHERE f.user_id = u.id AND f.direction = 'inbound'
+                      AND f.created_at >= :m) AS received_month
+           FROM users u ORDER BY u.is_admin DESC, u.username""",
+        {"m": month_start()},
+    ).fetchall()
+    return render_template("admin.html", people=people, shared_number=FROM_NUMBER, min_password=MIN_PASSWORD)
+
+
+@app.post("/admin/users")
+@admin_required
+def admin_create():
+    require_csrf()
+    username = request.form.get("username", "").strip()
+    password = request.form.get("password", "")
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9._-]{2,40}", username):
+            raise ValueError("Names use 2 to 40 letters, digits, dots, dashes or underscores.")
+        if db().execute("SELECT 1 FROM users WHERE username = ?", (username,)).fetchone():
+            raise ValueError("Someone already has that name.")
+        if len(password) < MIN_PASSWORD:
+            raise ValueError(f"The starting password needs at least {MIN_PASSWORD} characters.")
+        number, email, limit = parse_person_form()
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("admin"))
+    db().execute(
+        "INSERT INTO users (username, password_hash, fax_number, notify_email, monthly_page_limit, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (username, generate_password_hash(password, method=PW_METHOD), number, email, limit, now()),
+    )
+    db().commit()
+    flash(f"{username} can now sign in. Give them their name and starting password, and ask them to change it.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/users/<int:user_id>")
+@admin_required
+def admin_update(user_id):
+    require_csrf()
+    person = db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not person:
+        abort(404)
+    try:
+        number, email, limit = parse_person_form(existing_id=user_id)
+        password = request.form.get("password", "")
+        if password and len(password) < MIN_PASSWORD:
+            raise ValueError(f"A new password needs at least {MIN_PASSWORD} characters.")
+    except ValueError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("admin"))
+    active = 1 if (request.form.get("active") == "1" or user_id == current_user()["id"]) else 0
+    db().execute(
+        "UPDATE users SET fax_number = ?, notify_email = ?, monthly_page_limit = ?, active = ? WHERE id = ?",
+        (number, email, limit, active, user_id),
+    )
+    if password:
+        db().execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                     (generate_password_hash(password, method=PW_METHOD), user_id))
+    db().commit()
+    if password and user_id == current_user()["id"]:
+        sign_in(db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone())
+    flash(f"Saved changes for {person['username']}.", "ok")
+    return redirect(url_for("admin"))
+
+
+@app.post("/admin/users/<int:user_id>/delete")
+@admin_required
+def admin_delete(user_id):
+    require_csrf()
+    person = db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+    if not person:
+        abort(404)
+    if user_id == current_user()["id"]:
+        flash("You cannot delete your own account.", "error")
+        return redirect(url_for("admin"))
+    conn = db()
+    for row in conn.execute("SELECT file_path FROM faxes WHERE user_id = ? AND file_path IS NOT NULL", (user_id,)):
+        path = Path(row["file_path"]).resolve()
+        if DATA_DIR in path.parents:
+            path.unlink(missing_ok=True)
+    conn.execute("DELETE FROM events WHERE fax_id IN (SELECT id FROM faxes WHERE user_id = ?)", (user_id,))
+    conn.execute("DELETE FROM faxes WHERE user_id = ?", (user_id,))
+    conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    conn.commit()
+    flash(f"{person['username']} and all of their faxes and documents were deleted.", "ok")
+    return redirect(url_for("admin"))
 
 
 # ---------- monitoring ----------
@@ -279,38 +550,78 @@ def telnyx_health():
     return item
 
 
-def health():
-    conn = db()
-    items = [telnyx_health()]
-
-    hook = {"key": "webhooks", "label": "Status updates"}
-    last = conn.execute("SELECT MAX(occurred_at) FROM events WHERE event_type LIKE 'fax.%'").fetchone()[0]
-    stuck = conn.execute(
-        "SELECT COUNT(*) FROM faxes f WHERE direction = 'outbound' AND status NOT IN ('delivered', 'failed')"
-        " AND created_at < ? AND created_at > ? AND NOT EXISTS"
-        " (SELECT 1 FROM events e WHERE e.fax_id = f.id AND e.event_type LIKE 'fax.%')",
-        (now(-180), now(-86400)),
+def pages_used(user_id):
+    return db().execute(
+        "SELECT COALESCE(SUM(page_count), 0) FROM faxes WHERE user_id = ? AND direction = 'outbound'"
+        " AND status = 'delivered' AND created_at >= ?",
+        (user_id, month_start()),
     ).fetchone()[0]
-    if not PUBLIC_KEY:
-        hook.update(state="critical", text="Off: TELNYX_PUBLIC_KEY is missing, so statuses and incoming faxes cannot arrive.")
-    elif stuck:
-        hook.update(state="warning", text="Not arriving. Check the webhook URL in your Telnyx fax application.")
-    elif last:
-        hook.update(state="good", text="Working. Last update", at=iso(last))
-    else:
-        hook.update(state="off", text="Waiting for the first fax.")
-    items.append(hook)
 
-    if SMTP_HOST and NOTIFY_EMAIL:
-        items.append({"key": "email", "label": "Email notifications", "state": "good", "text": f"On, to {NOTIFY_EMAIL}"})
+
+def health(user):
+    conn = db()
+    items = []
+    telnyx = telnyx_health()
+
+    if user["is_admin"]:
+        items.append(telnyx)
+        hook = {"key": "webhooks", "label": "Status updates"}
+        last = conn.execute("SELECT MAX(occurred_at) FROM events WHERE event_type LIKE 'fax.%'").fetchone()[0]
+        stuck = conn.execute(
+            "SELECT COUNT(*) FROM faxes f WHERE direction = 'outbound' AND status NOT IN ('delivered', 'failed')"
+            " AND created_at < ? AND created_at > ? AND NOT EXISTS"
+            " (SELECT 1 FROM events e WHERE e.fax_id = f.id AND e.event_type LIKE 'fax.%')",
+            (now(-180), now(-86400)),
+        ).fetchone()[0]
+        if not PUBLIC_KEY:
+            hook.update(state="critical",
+                        text="Off: TELNYX_PUBLIC_KEY is missing, so statuses and incoming faxes cannot arrive.")
+        elif stuck:
+            hook.update(state="warning", text="Not arriving. Check the webhook URL in your Telnyx fax application.")
+        elif last:
+            hook.update(state="good", text="Working. Last update", at=iso(last))
+        else:
+            hook.update(state="off", text="Waiting for the first fax.")
+        items.append(hook)
+    elif telnyx["state"] == "good":
+        items.append({"key": "service", "label": "Fax service", "state": "good", "text": "Working"})
+    else:
+        items.append({"key": "service", "label": "Fax service", "state": "warning",
+                      "text": "There is a problem with the fax service. Let the administrator know."})
+
+    if user["fax_number"]:
+        items.append({"key": "number", "label": "Your fax number", "state": "good",
+                      "text": f"{pretty_number(user['fax_number'])}. You can send and receive."})
+    else:
+        items.append({"key": "number", "label": "Your fax number", "state": "off",
+                      "text": "Send only. You have no number of your own, so replies to your faxes"
+                              " go to the administrator, not to you."})
+
+    if not (SMTP_HOST and SMTP_FROM):
+        text = "Off. Add SMTP settings to turn on." if user["is_admin"] else "Not available on this server."
+        items.append({"key": "email", "label": "Email notifications", "state": "off", "text": text})
+    elif user["notify_email"]:
+        items.append({"key": "email", "label": "Email notifications", "state": "good",
+                      "text": f"On, to {user['notify_email']}"})
     else:
         items.append({"key": "email", "label": "Email notifications", "state": "off",
-                      "text": "Off. Add SMTP settings to turn on."})
+                      "text": "Off. Add your email under Account."})
 
-    free_gb = shutil.disk_usage(DATA_DIR).free / 1024 ** 3
-    items.append({"key": "storage", "label": "Storage",
-                  "state": "good" if free_gb >= 1 else "warning",
-                  "text": f"{free_gb:.1f} GB free" + ("" if free_gb >= 1 else ". Running low.")})
+    limit = user["monthly_page_limit"]
+    if limit is not None:
+        used = pages_used(user["id"])
+        if used >= limit:
+            items.append({"key": "allowance", "label": "Monthly allowance", "state": "warning",
+                          "text": f"Used up: {used} of {limit} pages sent this month. Sending resumes next month."})
+        else:
+            items.append({"key": "allowance", "label": "Monthly allowance", "state": "good",
+                          "text": f"{used} of {limit} pages sent this month"})
+
+    if user["is_admin"]:
+        free_gb = shutil.disk_usage(DATA_DIR).free / 1024 ** 3
+        items.append({"key": "storage", "label": "Storage",
+                      "state": "good" if free_gb >= 1 else "warning",
+                      "text": f"{free_gb:.1f} GB free" + ("" if free_gb >= 1 else ". Running low.")})
 
     worst = "good"
     for item in items:
@@ -321,11 +632,11 @@ def health():
     return {"overall": worst, "items": items}
 
 
-def stats():
+def stats(user_id):
     rows = db().execute(
         "SELECT direction, status, COUNT(*) AS n, COALESCE(SUM(page_count), 0) AS pages"
-        " FROM faxes WHERE created_at >= ? GROUP BY direction, status",
-        (now(-30 * 86400),),
+        " FROM faxes WHERE user_id = ? AND created_at >= ? GROUP BY direction, status",
+        (user_id, now(-30 * 86400)),
     ).fetchall()
     out = {"sent": 0, "delivered": 0, "failed": 0, "in_progress": 0, "received": 0, "pages": 0}
     for row in rows:
@@ -364,17 +675,25 @@ def fax_dict(row):
     }
 
 
+def my_fax(fax_id):
+    """A fax only if it belongs to the signed-in person."""
+    return db().execute("SELECT * FROM faxes WHERE id = ? AND user_id = ?",
+                        (fax_id, current_user()["id"])).fetchone()
+
+
 @app.get("/api/overview")
 @login_required
 def api_overview():
-    rows = db().execute("SELECT * FROM faxes ORDER BY created_at DESC LIMIT 300").fetchall()
-    return jsonify(faxes=[fax_dict(r) for r in rows], stats=stats(), health=health())
+    user = current_user()
+    rows = db().execute("SELECT * FROM faxes WHERE user_id = ? ORDER BY created_at DESC LIMIT 300",
+                        (user["id"],)).fetchall()
+    return jsonify(faxes=[fax_dict(r) for r in rows], stats=stats(user["id"]), health=health(user))
 
 
 @app.get("/api/fax/<fax_id>")
 @login_required
 def api_fax(fax_id):
-    row = db().execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
+    row = my_fax(fax_id)
     if not row:
         return jsonify(error="Not found"), 404
     events = db().execute(
@@ -395,9 +714,9 @@ def normalize_number(raw):
     return number if re.fullmatch(r"\+[1-9]\d{6,14}", number) else None
 
 
-def telnyx_send(local_path, to):
+def telnyx_send(local_path, to, from_number):
     headers = {"Authorization": f"Bearer {API_KEY}"}
-    fields = {"connection_id": CONNECTION_ID, "to": to, "from": FROM_NUMBER}
+    fields = {"connection_id": CONNECTION_ID, "to": to, "from": from_number}
     mime = mimetypes.guess_type(local_path.name)[0] or "application/octet-stream"
     with open(local_path, "rb") as fh:
         resp = requests.post(f"{TELNYX_API}/faxes", headers=headers, data=fields,
@@ -429,6 +748,11 @@ def media(name):
 def api_send():
     if not csrf_ok():
         return jsonify(error="This page is out of date. Reload it and try again."), 400
+    user = current_user()
+    limit = user["monthly_page_limit"]
+    if limit is not None and pages_used(user["id"]) >= limit:
+        return jsonify(error=f"You have used your {limit} pages for this month. Sending resumes next month."), 403
+
     to = normalize_number(request.form.get("to"))
     upload = request.files.get("document")
     if not to:
@@ -441,12 +765,13 @@ def api_send():
 
     local_path = DATA_DIR / "sent" / f"{uuid.uuid4().hex}.{ext}"
     upload.save(local_path)
+    from_number = user["fax_number"] or FROM_NUMBER
 
     try:
-        resp = telnyx_send(local_path, to)
+        resp = telnyx_send(local_path, to, from_number)
     except requests.RequestException:
         local_path.unlink(missing_ok=True)
-        return jsonify(error="Could not reach Telnyx. Check the server's internet connection and try again."), 502
+        return jsonify(error="Could not reach the fax service. Please try again in a moment."), 502
 
     if resp.status_code >= 300:
         local_path.unlink(missing_ok=True)
@@ -454,26 +779,25 @@ def api_send():
             detail = "; ".join(e.get("detail") or e.get("title", "") for e in resp.json()["errors"])
         except Exception:
             detail = resp.text[:300]
-        return jsonify(error=f"Telnyx did not accept the fax: {detail}"), 502
+        return jsonify(error=f"The fax service did not accept the fax: {detail}"), 502
 
     fax = resp.json()["data"]
     conn = db()
     conn.execute(
-        "INSERT OR REPLACE INTO faxes (id, direction, from_number, to_number, status, file_path, filename,"
-        " created_at, updated_at) VALUES (?, 'outbound', ?, ?, ?, ?, ?, ?, ?)",
-        (fax["id"], FROM_NUMBER, to, fax.get("status", "queued"), str(local_path),
+        "INSERT OR REPLACE INTO faxes (id, user_id, direction, from_number, to_number, status, file_path, filename,"
+        " created_at, updated_at) VALUES (?, ?, 'outbound', ?, ?, ?, ?, ?, ?, ?)",
+        (fax["id"], user["id"], from_number, to, fax.get("status", "queued"), str(local_path),
          Path(upload.filename).name[:200], now(), now()),
     )
     add_event(conn, fax["id"], "app.submitted")
     conn.commit()
-    row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax["id"],)).fetchone()
-    return jsonify(fax=fax_dict(row))
+    return jsonify(fax=fax_dict(my_fax(fax["id"])))
 
 
 @app.get("/fax/<fax_id>/file")
 @login_required
 def fax_file(fax_id):
-    row = db().execute("SELECT file_path, filename FROM faxes WHERE id = ?", (fax_id,)).fetchone()
+    row = my_fax(fax_id)
     if not row or not row["file_path"]:
         abort(404)
     path = Path(row["file_path"]).resolve()
@@ -484,14 +808,14 @@ def fax_file(fax_id):
 
 # ---------- email notifications ----------
 
-def send_email(subject, text, attachment=None):
+def send_email(to, subject, text, attachment=None):
     """Send a notification. Never raises: a mail problem must not break fax handling."""
-    if not (SMTP_HOST and SMTP_FROM and NOTIFY_EMAIL):
+    if not (SMTP_HOST and SMTP_FROM and to):
         return
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = SMTP_FROM
-    msg["To"] = NOTIFY_EMAIL
+    msg["To"] = to
     try:
         if attachment:
             path = Path(attachment)
@@ -518,24 +842,24 @@ def send_email(subject, text, attachment=None):
         app.logger.exception("Could not send notification email")
 
 
-def notify(event, direction, p, attachment=None):
+def notify(to, event, direction, p, attachment=None):
     sender, recipient = p.get("from") or "unknown", p.get("to") or "unknown"
     pages = p.get("page_count")
     page_text = f"Pages: {pages}\n" if pages else ""
     if event == "fax.delivered":
-        send_email(f"Fax delivered to {recipient}",
+        send_email(to, f"Fax delivered to {recipient}",
                    f"Your fax to {recipient} was delivered.\n{page_text}")
     elif event == "fax.received":
-        send_email(f"Fax received from {sender}",
+        send_email(to, f"Fax received from {sender}",
                    f"A fax from {sender} arrived on {recipient}.\n{page_text}", attachment)
     elif event == "fax.failed":
         code = p.get("failure_reason")
         reason = FAILURE_TEXT.get(code) or code or "no reason given"
         if direction == "inbound":
-            send_email(f"Incoming fax from {sender} failed",
+            send_email(to, f"Incoming fax from {sender} failed",
                        f"A fax from {sender} could not be received.\nReason: {reason}\n")
         else:
-            send_email(f"Fax to {recipient} failed",
+            send_email(to, f"Fax to {recipient} failed",
                        f"Your fax to {recipient} was not delivered.\nReason: {reason}\n")
 
 
@@ -567,6 +891,15 @@ def download_received(fax_id, media_url):
     return str(path)
 
 
+def owner_of_new_fax(conn, direction, to_number):
+    """Incoming faxes belong to whoever owns the number they were sent to; anything else to the administrator."""
+    if direction == "inbound" and to_number:
+        row = conn.execute("SELECT id FROM users WHERE fax_number = ? AND active = 1", (to_number,)).fetchone()
+        if row:
+            return row["id"]
+    return admin_id(conn)
+
+
 @app.post("/webhooks/telnyx")
 def telnyx_webhook():
     if not PUBLIC_KEY:
@@ -591,10 +924,12 @@ def telnyx_webhook():
     row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
     is_new = row is None
     if is_new:
+        direction = p.get("direction", "inbound")
         conn.execute(
-            "INSERT OR IGNORE INTO faxes (id, direction, from_number, to_number, status, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (fax_id, p.get("direction", "inbound"), p.get("from"), p.get("to"), p.get("status"), now(), now()),
+            "INSERT OR IGNORE INTO faxes (id, user_id, direction, from_number, to_number, status, created_at,"
+            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (fax_id, owner_of_new_fax(conn, direction, p.get("to")), direction, p.get("from"), p.get("to"),
+             p.get("status"), now(), now()),
         )
         row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
 
@@ -621,12 +956,14 @@ def telnyx_webhook():
     add_event(conn, fax_id, event, p.get("failure_reason"), event_id)
     conn.commit()
 
-    # Email once per outcome: skip repeats of an outcome already recorded.
+    # Email the fax's owner once per outcome: skip repeats of an outcome already recorded.
+    owner = conn.execute("SELECT notify_email FROM users WHERE id = ? AND active = 1", (row["user_id"],)).fetchone()
+    to = owner["notify_email"] if owner else None
     if event == "fax.received":
         if downloaded:
-            notify(event, row["direction"], p, downloaded)
+            notify(to, event, row["direction"], p, downloaded)
     elif event in ("fax.delivered", "fax.failed") and (is_new or row["status"] != new_status):
-        notify(event, row["direction"], p)
+        notify(to, event, row["direction"], p)
 
     return "", 200
 
