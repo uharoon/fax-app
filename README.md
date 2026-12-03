@@ -72,8 +72,24 @@ Accounts are by invitation only; there is no public sign-up.
 - **Removing someone:** "Can sign in" switches access off and keeps their data; "Delete person" also
   deletes all their faxes and documents.
 
-Be honest with the people you invite: the documents are stored unencrypted on this server, so whoever
-administers the server can technically read the files, and Telnyx handles every fax in transit.
+## Encryption and retention
+
+- **Stored documents are encrypted per person.** Each account has its own key pair. A document is locked
+  with the owner's public key as soon as Telnyx has it, and can only be opened with their private key,
+  which is itself locked with their password. Neither the database nor the files on disk are enough to
+  read a document, and the administrator has no way to open another person's documents.
+- **A forgotten password loses the documents.** When the administrator sets a new password for someone
+  under People, that person's stored documents are removed, because only the old password could open
+  them. Changing your own password under Account keeps everything readable.
+- **Documents are deleted after `RETENTION_DAYS`** (30 by default; 0 keeps them forever). The history
+  line stays. Download anything that must be kept longer.
+- **Emails never contain the document.** A notification says a fax arrived; you sign in to read it.
+- **Accounts created before this feature** get their keys, and have their existing documents locked,
+  the next time they sign in.
+
+What this does not cover, and what to tell the people you invite: Telnyx handles every fax in transit;
+a document is briefly in plain form on the server while it is being sent or received; and whoever
+controls the server could change the software. It protects stored documents, not a hostile operator.
 
 ## Updating
 
@@ -93,7 +109,7 @@ For Gmail use `smtp.gmail.com`, port `587`, and an app password. If no email arr
 
 ## Notes
 
-- Faxes are stored in `DATA_DIR` (`sent/`, `received/`, and `faxes.db`). Back that folder up if the faxes matter.
+- Faxes are stored encrypted in `DATA_DIR` (`sent/`, `received/`, and `faxes.db`). A backup must include `faxes.db`: it holds the locked keys, and the files are useless without it.
 - Upload limit is 20 MB per fax (Telnyx's limit for direct uploads).
 - The webhook rejects anything not signed by Telnyx. Everything else requires signing in.
 - Already running nginx instead of Caddy? Proxy your HTTPS site to `127.0.0.1:8000`, pass

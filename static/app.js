@@ -234,8 +234,9 @@
       ["Started", fullTime(fax.created_at)],
     ];
     if (fax.pages) rows.push(["Pages", fax.pages]);
-    if (fax.filename && !inbound) rows.push(["Document", fax.filename]);
+    if (fax.filename && !inbound && fax.has_file) rows.push(["Document", fax.filename]);
     if (fax.status === "failed") rows.push(["Why it failed", fax.failure_text || "No reason was given."]);
+    if (!fax.has_file && fax.file_note) rows.push(["Document", fax.file_note]);
 
     const events = detail.events.length
       ? `<ul class="timeline">${detail.events

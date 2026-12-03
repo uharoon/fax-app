@@ -11,7 +11,7 @@
   <main class="page page-narrow">
     <div>
       <h1>People</h1>
-      <p class="muted">Add the people who may use this service. You see how much each person sends, never their faxes or documents.</p>
+      <p class="muted">Add the people who may use this service. You see how much each person sends, never their faxes or documents: those are encrypted with each person's own password.</p>
     </div>
     {% for category, m in get_flashed_messages(with_categories=true) %}<div class="{{ 'notice' if category == 'ok' else 'alert' }}" role="alert">{{ m }}</div>{% endfor %}
 
@@ -45,9 +45,10 @@
                   <input type="email" name="notify_email" value="{{ p.notify_email or '' }}" placeholder="None"></label>
                 <label class="field"><span>Pages per month</span>
                   <input type="number" name="monthly_page_limit" min="0" value="{{ p.monthly_page_limit if p.monthly_page_limit is not none else '' }}" placeholder="No limit"></label>
-                <label class="field"><span>Set a new password</span>
-                  <input type="password" name="password" autocomplete="new-password" placeholder="Leave empty to keep"></label>
                 {% if p.id != me.id %}
+                <label class="field"><span>Set a new password</span>
+                  <input type="password" name="password" autocomplete="new-password" placeholder="Leave empty to keep">
+                  <small class="hint">Only for a forgotten password. It permanently removes their stored documents, because only their old password could open them.</small></label>
                 <label class="check"><input type="checkbox" name="active" value="1" {% if p.active %}checked{% endif %}> Can sign in</label>
                 {% else %}
                 <input type="hidden" name="active" value="1">
