@@ -38,6 +38,19 @@
             </label>
           </div>
 
+          <div class="field">
+            <div class="retry-row">
+              <label class="check"><input type="checkbox" id="retry" checked> Keep trying until it goes through</label>
+              <label class="retry-max">up to
+                <select id="max-attempts" aria-label="Maximum attempts">
+                  <option value="3">3</option>
+                  <option value="5" selected>5</option>
+                  <option value="10">10</option>
+                </select> attempts</label>
+            </div>
+            <small class="hint">If the line is busy or nobody answers, the fax is sent again automatically, a few minutes to two hours apart. Each attempt is a charged call.</small>
+          </div>
+
           <div id="form-error" class="alert" role="alert" hidden></div>
           <div id="progress" class="progress" hidden><div id="progress-bar" class="progress-bar"></div></div>
           <button id="send-btn" class="btn btn-primary btn-block">Send fax</button>

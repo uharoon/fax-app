@@ -14,6 +14,7 @@ import secrets
 import shutil
 import smtplib
 import sqlite3
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -100,8 +101,21 @@ MEDIA_LINK_SECS = 3600
 # Stored documents are deleted after this many days (the history line stays). 0 keeps them forever.
 RETENTION_DAYS = int(env("RETENTION_DAYS", "30"))
 
+# Automatic retries: minutes to wait before attempt 2, 3, ... (the last value repeats).
+RETRY_DELAYS_MIN = [2, 5, 10, 20, 30, 60, 60, 120, 120]
+MAX_ATTEMPTS_CAP = 10
+# Failures worth trying again. Anything else (wrong number, not a fax machine, bad file) will not
+# get better by itself, so those stop at once.
+RETRIABLE = {
+    "user_busy", "receiver_no_answer", "receiver_call_dropped", "receiver_communication_error",
+    "receiver_no_response", "receiver_decline", "destination_unreachable", "sender_call_dropped",
+    "sender_communication_error", "sender_no_response", "service_unavailable",
+    "connection_channel_limit_exceeded",
+}
+
 (DATA_DIR / "sent").mkdir(parents=True, exist_ok=True)
 (DATA_DIR / "received").mkdir(parents=True, exist_ok=True)
+(DATA_DIR / "retry").mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "faxes.db"
 ASSET_VERSION = str(int(time.time()))
 # Checked when a sign-in names an unknown user, so both cases take the same time.
@@ -111,6 +125,9 @@ app = Flask(__name__)
 app.secret_key = env("SECRET_KEY", required=True)
 # Wraps each person's document key inside their own session cookie, so the key is never stored on the server.
 COOKIE_BOX = SecretBox(hashlib.sha256(b"fax-cookie-wrap:" + app.secret_key.encode()).digest())
+# Locks the temporary copy of a document that is kept only while automatic retries are pending.
+# The server must be able to resend it while its owner is signed out, so this key is the server's.
+RETRY_BOX = SecretBox(hashlib.sha256(b"fax-retry-copy:" + app.secret_key.encode()).digest())
 app.config.update(
     MAX_CONTENT_LENGTH=20 * 1024 * 1024,  # Telnyx direct-upload limit
     SESSION_COOKIE_HTTPONLY=True,
@@ -248,6 +265,13 @@ def maintenance(conn):
         ).fetchall()
         for row in plain:
             encrypt_fax_file(conn, row)
+        # A retry chain lasts some hours at most; anything older is abandoned.
+        for row in conn.execute(
+            "SELECT * FROM faxes WHERE retry_path IS NOT NULL AND created_at < ?", (now(-86400),)
+        ).fetchall():
+            end_retries(conn, row)
+            conn.execute("UPDATE faxes SET status = 'failed' WHERE id = ? AND status IN ('retry_wait', 'retrying')",
+                         (row["id"],))
         if RETENTION_DAYS > 0:
             old = conn.execute(
                 "SELECT id, file_path FROM faxes WHERE file_path IS NOT NULL AND created_at < ?",
@@ -307,6 +331,14 @@ def init_db():
     add_column(conn, "faxes", "doc_sha256", "TEXT")
     add_column(conn, "faxes", "doc_bytes", "INTEGER")
     add_column(conn, "faxes", "duration_secs", "INTEGER")
+    # Retries: `id` stays the first attempt's carrier id; `telnyx_id` is the current attempt's.
+    add_column(conn, "faxes", "telnyx_id", "TEXT")
+    add_column(conn, "faxes", "attempt", "INTEGER DEFAULT 1")
+    add_column(conn, "faxes", "max_attempts", "INTEGER DEFAULT 1")
+    add_column(conn, "faxes", "next_retry_at", "TEXT")
+    add_column(conn, "faxes", "retry_path", "TEXT")
+    add_column(conn, "faxes", "base_url", "TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS faxes_telnyx ON faxes (telnyx_id)")
     add_column(conn, "users", "public_key", "TEXT")
     add_column(conn, "users", "enc_private_key", "TEXT")
     add_column(conn, "users", "kdf_salt", "TEXT")
@@ -661,6 +693,8 @@ def admin_delete(user_id):
         path = Path(row["file_path"]).resolve()
         if DATA_DIR in path.parents:
             path.unlink(missing_ok=True)
+    for row in conn.execute("SELECT * FROM faxes WHERE user_id = ? AND retry_path IS NOT NULL", (user_id,)).fetchall():
+        end_retries(conn, row)
     conn.execute("DELETE FROM events WHERE fax_id IN (SELECT id FROM faxes WHERE user_id = ?)", (user_id,))
     conn.execute("DELETE FROM faxes WHERE user_id = ?", (user_id,))
     conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
@@ -830,6 +864,10 @@ def fax_dict(row):
         "filename": row["filename"],
         "has_file": bool(row["file_path"]),
         "has_report": row["direction"] == "outbound" and row["status"] in ("delivered", "failed"),
+        "attempt": row["attempt"] or 1,
+        "max_attempts": row["max_attempts"] or 1,
+        "next_retry_at": iso(row["next_retry_at"]),
+        "will_retry": bool(row["retry_path"]) and (row["attempt"] or 1) < (row["max_attempts"] or 1),
         "file_note": "The stored document has been deleted. Only this history entry remains."
                      if row["file_deleted_at"] and not row["file_path"] else None,
         "created_at": iso(row["created_at"]),
@@ -864,7 +902,8 @@ def api_fax(fax_id):
     ).fetchall()
     return jsonify(
         fax=fax_dict(row),
-        events=[{"type": e["event_type"], "detail": e["detail"], "at": iso(e["occurred_at"])} for e in events],
+        events=[{"type": e["event_type"], "detail": FAILURE_TEXT.get(e["detail"], e["detail"]),
+                 "at": iso(e["occurred_at"])} for e in events],
     )
 
 
@@ -877,20 +916,22 @@ def normalize_number(raw):
     return number if re.fullmatch(r"\+[1-9]\d{6,14}", number) else None
 
 
-def telnyx_send(local_path, to, from_number):
-    """Returns (response, sent_by_link). When sent by link, Telnyx still has to fetch the document."""
+def telnyx_send(name, data, to, from_number, base_url):
+    """Hand a document to Telnyx. `name` is its stored file name and `data` its bytes.
+
+    Returns (response, sent_by_link). When sent by link, Telnyx still has to fetch the document
+    from <base_url>/media/<name>.
+    """
     headers = {"Authorization": f"Bearer {API_KEY}"}
     fields = {"connection_id": CONNECTION_ID, "to": to, "from": from_number}
-    mime = mimetypes.guess_type(local_path.name)[0] or "application/octet-stream"
-    with open(local_path, "rb") as fh:
-        resp = requests.post(f"{TELNYX_API}/faxes", headers=headers, data=fields,
-                             files={"contents": (local_path.name, fh, mime)}, timeout=120)
-    if resp.status_code != 422:
+    mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+    resp = requests.post(f"{TELNYX_API}/faxes", headers=headers, data=fields,
+                         files={"contents": (name, data, mime)}, timeout=120)
+    if resp.status_code != 422 or not base_url:
         return resp, False
     # Direct upload refused: let Telnyx fetch the document from a short-lived link instead.
     app.logger.warning("Telnyx refused the direct upload (%s), retrying with a link", resp.text[:300])
-    base = PUBLIC_URL or request.url_root
-    media_url = base.rstrip("/") + url_for("media", name=local_path.name)
+    media_url = f"{base_url.rstrip('/')}/media/{name}"
     return requests.post(f"{TELNYX_API}/faxes", headers=headers,
                          json={**fields, "media_url": media_url}, timeout=60), True
 
@@ -902,9 +943,17 @@ def media(name):
     if not re.fullmatch(r"[0-9a-f]{32}\.[a-z]{2,4}", name):
         abort(404)
     path = DATA_DIR / "sent" / name
-    if not path.is_file() or time.time() - path.stat().st_mtime > MEDIA_LINK_SECS:
-        abort(404)
-    return send_file(path)
+    if path.is_file() and time.time() - path.stat().st_mtime <= MEDIA_LINK_SECS:
+        return send_file(path)
+    # During an automatic retry the document exists only as a locked retry copy.
+    locked = DATA_DIR / "retry" / f"{name}.bin"
+    if locked.is_file() and time.time() - locked.stat().st_mtime <= MEDIA_LINK_SECS:
+        try:
+            data = RETRY_BOX.decrypt(locked.read_bytes())
+        except CryptoError:
+            abort(404)
+        return send_file(io.BytesIO(data), mimetype=mimetypes.guess_type(name)[0] or "application/octet-stream")
+    abort(404)
 
 
 @app.post("/api/send")
@@ -930,12 +979,17 @@ def api_send():
     local_path = DATA_DIR / "sent" / f"{uuid.uuid4().hex}.{ext}"
     upload.save(local_path)
     # Fingerprint of exactly what was sent, kept for the delivery confirmation even after the document is deleted.
-    doc_bytes = local_path.stat().st_size
-    doc_sha256 = hashlib.sha256(local_path.read_bytes()).hexdigest()
+    data = local_path.read_bytes()
+    doc_bytes = len(data)
+    doc_sha256 = hashlib.sha256(data).hexdigest()
     from_number = user["fax_number"] or FROM_NUMBER
-
+    max_attempts = 1
+    if request.form.get("retry") == "1":
+        wanted = request.form.get("max_attempts", "")
+        max_attempts = min(MAX_ATTEMPTS_CAP, max(2, int(wanted))) if wanted.isdigit() else 5
+    base_url = PUBLIC_URL or request.url_root
     try:
-        resp, by_link = telnyx_send(local_path, to, from_number)
+        resp, by_link = telnyx_send(local_path.name, data, to, from_number, base_url)
     except requests.RequestException:
         local_path.unlink(missing_ok=True)
         return jsonify(error="Could not reach the fax service. Please try again in a moment."), 502
@@ -956,7 +1010,17 @@ def api_send():
         (fax["id"], user["id"], from_number, to, fax.get("status", "queued"), str(local_path),
          Path(upload.filename).name[:200], now(), now()),
     )
-    conn.execute("UPDATE faxes SET doc_sha256 = ?, doc_bytes = ? WHERE id = ?", (doc_sha256, doc_bytes, fax["id"]))
+    retry_path = None
+    if max_attempts > 1:
+        # Kept, locked with the server's key, only until the fax is delivered or the attempts run out.
+        retry_file = DATA_DIR / "retry" / f"{local_path.name}.bin"
+        retry_file.write_bytes(RETRY_BOX.encrypt(data))
+        retry_path = str(retry_file)
+    conn.execute(
+        "UPDATE faxes SET doc_sha256 = ?, doc_bytes = ?, attempt = 1, max_attempts = ?, retry_path = ?, base_url = ?"
+        " WHERE id = ?",
+        (doc_sha256, doc_bytes, max_attempts, retry_path, base_url, fax["id"]),
+    )
     add_event(conn, fax["id"], "app.submitted")
     conn.commit()
     if not by_link:
@@ -986,9 +1050,124 @@ def fax_file(fax_id):
                      mimetype=mimetypes.guess_type(name)[0] or "application/octet-stream")
 
 
+# ---------- automatic retries ----------
+
+def end_retries(conn, row):
+    """Stop retrying a fax and delete its retry copy."""
+    if row["retry_path"]:
+        path = Path(row["retry_path"]).resolve()
+        if DATA_DIR in path.parents:
+            path.unlink(missing_ok=True)
+    conn.execute("UPDATE faxes SET retry_path = NULL, next_retry_at = NULL WHERE id = ?", (row["id"],))
+
+
+def schedule_retry(conn, row, reason):
+    """After a failed attempt, schedule the next one if that is allowed. Returns True if it was."""
+    attempt = row["attempt"] or 1
+    if not row["retry_path"] or attempt >= (row["max_attempts"] or 1) or reason not in RETRIABLE:
+        end_retries(conn, row)
+        return False
+    delay = RETRY_DELAYS_MIN[min(attempt - 1, len(RETRY_DELAYS_MIN) - 1)]
+    conn.execute(
+        "UPDATE faxes SET status = 'retry_wait', next_retry_at = ?, failure_reason = ?, updated_at = ? WHERE id = ?",
+        (now(delay * 60), reason, now(), row["id"]),
+    )
+    add_event(conn, row["id"], "app.retry_scheduled", reason)
+    return True
+
+
+def attempt_retry(conn, row):
+    """Send the next attempt of a fax whose turn has come (already claimed by the caller)."""
+    attempt = (row["attempt"] or 1) + 1
+    conn.execute("UPDATE faxes SET attempt = ? WHERE id = ?", (attempt, row["id"]))
+    resp = None
+    try:
+        path = Path(row["retry_path"])
+        data = RETRY_BOX.decrypt(path.read_bytes())
+        os.utime(path)  # restarts the window in which Telnyx may fetch the document by link
+        resp, _by_link = telnyx_send(path.name[:-4], data, row["to_number"], row["from_number"], row["base_url"])
+    except (OSError, TypeError, CryptoError, requests.RequestException):
+        app.logger.exception("Retry of fax %s could not be sent", row["id"])
+
+    new_id = None
+    if resp is not None and resp.status_code < 300:
+        try:
+            new_id = resp.json()["data"]["id"]
+        except (ValueError, KeyError, TypeError):
+            new_id = None
+    if new_id:
+        # If the carrier's first report for the new attempt got here before this line, it created a
+        # stray record: fold it back into this fax.
+        conn.execute("UPDATE events SET fax_id = ? WHERE fax_id = ?", (row["id"], new_id))
+        conn.execute("DELETE FROM faxes WHERE id = ? AND id != ?", (new_id, row["id"]))
+        conn.execute(
+            "UPDATE faxes SET telnyx_id = ?, status = 'queued', failure_reason = NULL, next_retry_at = NULL,"
+            " updated_at = ? WHERE id = ?",
+            (new_id, now(), row["id"]),
+        )
+        add_event(conn, row["id"], "app.retry_sent", f"Attempt {attempt} of {row['max_attempts']}")
+    else:
+        fresh = conn.execute("SELECT * FROM faxes WHERE id = ?", (row["id"],)).fetchone()
+        if not schedule_retry(conn, fresh, "service_unavailable"):
+            conn.execute(
+                "UPDATE faxes SET status = 'failed', failure_reason = 'service_unavailable', updated_at = ? WHERE id = ?",
+                (now(), row["id"]),
+            )
+            add_event(conn, row["id"], "fax.failed", "service_unavailable")
+    conn.commit()
+
+
+def run_due_retries():
+    conn = db()
+    # An attempt that was claimed but never finished (the worker was restarted) goes back in the queue.
+    conn.execute("UPDATE faxes SET status = 'retry_wait' WHERE status = 'retrying' AND updated_at < ?", (now(-600),))
+    conn.commit()
+    due = conn.execute("SELECT id FROM faxes WHERE status = 'retry_wait' AND next_retry_at <= ?", (now(),)).fetchall()
+    for item in due:
+        # Claim it first, so two workers never send the same attempt.
+        claimed = conn.execute(
+            "UPDATE faxes SET status = 'retrying', updated_at = ? WHERE id = ? AND status = 'retry_wait'",
+            (now(), item["id"]),
+        )
+        conn.commit()
+        if claimed.rowcount == 1:
+            attempt_retry(conn, conn.execute("SELECT * FROM faxes WHERE id = ?", (item["id"],)).fetchone())
+
+
+def retry_worker():
+    while True:
+        time.sleep(30)
+        try:
+            with app.app_context():
+                run_due_retries()
+        except Exception:
+            app.logger.exception("Retry worker error")
+
+
+@app.post("/api/fax/<fax_id>/stop-retry")
+@login_required
+def api_stop_retry(fax_id):
+    if not csrf_ok():
+        return jsonify(error="This page is out of date. Reload it and try again."), 400
+    row = my_fax(fax_id)
+    if not row:
+        return jsonify(error="Not found"), 404
+    conn = db()
+    conn.execute("UPDATE faxes SET max_attempts = COALESCE(attempt, 1) WHERE id = ?", (fax_id,))
+    conn.execute("UPDATE faxes SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'retry_wait'",
+                 (now(), fax_id))
+    end_retries(conn, row)
+    add_event(conn, fax_id, "app.retry_cancelled")
+    conn.commit()
+    return jsonify(fax=fax_dict(my_fax(fax_id)))
+
+
 # ---------- delivery confirmation ----------
 
 EVENT_LABEL = {
+    "app.retry_scheduled": "Another attempt scheduled",
+    "app.retry_sent": "New attempt handed to the carrier",
+    "app.retry_cancelled": "Further attempts cancelled",
     "app.submitted": "Handed to the carrier",
     "fax.queued": "Queued by the carrier",
     "fax.media.processed": "Document prepared for sending",
@@ -1008,7 +1187,7 @@ def fax_report(fax_id):
     events = db().execute(
         "SELECT event_type, occurred_at FROM events WHERE fax_id = ? ORDER BY id", (fax_id,)
     ).fetchall()
-    finished = next((e["occurred_at"] for e in events if e["event_type"] in ("fax.delivered", "fax.failed")),
+    finished = next((e["occurred_at"] for e in reversed(events) if e["event_type"] in ("fax.delivered", "fax.failed")),
                     row["updated_at"])
     duration = None
     if row["duration_secs"] is not None:
@@ -1146,7 +1325,11 @@ def telnyx_webhook():
     if event_id and conn.execute("SELECT 1 FROM events WHERE event_id = ?", (event_id,)).fetchone():
         return "", 200  # Telnyx repeated a webhook we already handled
 
-    row = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
+    row = conn.execute("SELECT * FROM faxes WHERE id = ? OR telnyx_id = ?", (fax_id, fax_id)).fetchone()
+    if row is not None:
+        if fax_id != (row["telnyx_id"] or row["id"]) or row["status"] in ("retry_wait", "retrying"):
+            return "", 200  # a report about an earlier attempt that has already been dealt with
+        fax_id = row["id"]  # from here on: this fax's own record (named after its first attempt)
     is_new = row is None
     if is_new:
         direction = p.get("direction", "inbound")
@@ -1188,8 +1371,16 @@ def telnyx_webhook():
         encrypt_fax_file(conn, row)
 
     add_event(conn, fax_id, event, p.get("failure_reason"), event_id)
+    will_retry = False
+    if row["direction"] == "outbound" and event in ("fax.failed", "fax.delivered"):
+        fresh = conn.execute("SELECT * FROM faxes WHERE id = ?", (fax_id,)).fetchone()
+        if event == "fax.failed":
+            will_retry = schedule_retry(conn, fresh, p.get("failure_reason"))
+        else:
+            end_retries(conn, fresh)
     conn.commit()
     maintenance(conn)
+    p = {**p, "fax_id": fax_id}
 
     # Email the fax's owner once per outcome: skip repeats of an outcome already recorded.
     owner = conn.execute("SELECT notify_email FROM users WHERE id = ? AND active = 1", (row["user_id"],)).fetchone()
@@ -1197,10 +1388,14 @@ def telnyx_webhook():
     if event == "fax.received":
         if downloaded:
             notify(to, event, row["direction"], p)
-    elif event in ("fax.delivered", "fax.failed") and (is_new or row["status"] != new_status):
+    elif event in ("fax.delivered", "fax.failed") and (is_new or row["status"] != new_status) and not will_retry:
         notify(to, event, row["direction"], p)
 
     return "", 200
+
+
+# One retry loop per worker process; the claim in run_due_retries keeps them from colliding.
+threading.Thread(target=retry_worker, name="fax-retries", daemon=True).start()
 
 
 if __name__ == "__main__":

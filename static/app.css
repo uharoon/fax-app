@@ -267,3 +267,14 @@ details[open] .chev { background: var(--surface-2); }
   .person-edit { padding: 4px 14px 16px; }
   .nav .btn, .topbar-right .btn { padding: 6px 8px; font-size: 14px; }
 }
+
+/* ----- automatic retries ----- */
+.retry-row { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; }
+.retry-row .check { font-weight: 600; font-size: 14px; }
+.retry-max { font-size: 14px; color: var(--text-2); display: inline-flex; align-items: center; gap: 6px; }
+.retry-max select { font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 4px 6px; }
+.badge[data-tone="waiting"] { background: var(--warning-soft); }
+.badge[data-tone="waiting"] svg { color: #a86f00; }
+@media (prefers-color-scheme: dark) { .badge[data-tone="waiting"] svg { color: var(--warning); } }
+.fax-row .row-reason { white-space: normal; }
+.timeline li > span { min-width: 0; }

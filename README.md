@@ -55,6 +55,21 @@ Open `https://YOUR-DOMAIN` and sign in as `admin` with `APP_PASSWORD`.
 - **Activity:** every fax, updating live. Filter by In progress, Sent, Received or Failed, or search by
   number or file name. Click a fax for its step-by-step history, the reason for a failure, and the document.
 
+## Automatic retries
+
+With **Keep trying until it goes through** ticked on the send form (the default), a fax that fails because
+the line was busy, nobody answered or the call dropped is sent again automatically: after 2, 5, 10, 20, 30
+and 60 minutes, then every one to two hours, up to the number of attempts chosen (3, 5 or 10).
+
+- Failures that will not fix themselves (invalid number, not a fax machine, unsupported file) stop at once.
+- It is one fax in Activity throughout: it shows "Will try again" with the time of the next attempt, and its
+  step-by-step history lists every attempt. **Stop retrying** in the fax's details cancels further attempts.
+- You are emailed only about the final outcome, not each failed attempt.
+- Every attempt is a call the carrier charges for, which is why the number of attempts is capped.
+- While retries are pending, the server keeps a copy of the document that it can read itself (locked with a
+  key from `SECRET_KEY`), because it must be able to resend while you are signed out. That copy is deleted
+  when the fax is delivered, the attempts run out or you stop them; 24 hours at the latest.
+
 ## Proof of delivery
 
 Every finished outgoing fax has a printable record: open the fax in Activity and choose **Proof of delivery**

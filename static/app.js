@@ -41,6 +41,7 @@
     warn: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M12 6v8M12 18v.5"/></svg>',
     dash: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M7 12h10"/></svg>',
     spin: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9"/></svg>',
+    clock: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     out: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 17 17 7"/><path d="M9 7h8v8"/></svg>',
     in: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 7 7 17"/><path d="M15 17H7V9"/></svg>',
   };
@@ -56,9 +57,12 @@
     "media.processing": { label: "Processing", tone: "active", step: 2 },
     received: { label: "Received", tone: "good", step: 3 },
     failed: { label: "Failed", tone: "critical", step: 0 },
+    retry_wait: { label: "Will try again", tone: "waiting", step: 0 },
+    retrying: { label: "Trying again", tone: "active", step: 1 },
   };
   const statusOf = (fax) => STATUS[fax.status] || { label: fax.status, tone: "active", step: 1 };
-  const isActive = (fax) => statusOf(fax).tone === "active";
+  const isActive = (fax) => ["active", "waiting"].includes(statusOf(fax).tone);
+  const shortTime = (isoStamp) => (isoStamp ? new Date(isoStamp).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }) : "");
 
   const EVENT_LABEL = {
     "app.submitted": "Handed to Telnyx",
@@ -70,6 +74,9 @@
     "fax.receiving.started": "Incoming fax started",
     "fax.media.processing.started": "Processing the document",
     "fax.received": "Received",
+    "app.retry_scheduled": "Did not go through, will try again",
+    "app.retry_sent": "Trying again",
+    "app.retry_cancelled": "You stopped further attempts",
   };
 
   function toast(message) {
@@ -97,7 +104,7 @@
   // ---------- rendering ----------
   function badge(fax) {
     const s = statusOf(fax);
-    const icon = s.tone === "good" ? ICON.check : s.tone === "critical" ? ICON.cross : ICON.spin;
+    const icon = s.tone === "good" ? ICON.check : s.tone === "critical" ? ICON.cross : s.tone === "waiting" ? ICON.clock : ICON.spin;
     return `<span class="badge" data-tone="${s.tone}">${icon}${esc(s.label)}</span>`;
   }
 
@@ -167,7 +174,10 @@
         const other = inbound ? fax.from : fax.to;
         const parts = [inbound ? "Received" : fax.filename || "Sent"];
         if (fax.pages) parts.push(`${fax.pages} page${fax.pages === 1 ? "" : "s"}`);
-        const extra = fax.status === "failed" && fax.failure_text
+        if (fax.max_attempts > 1 && (fax.attempt > 1 || fax.status === "retry_wait")) parts.push(`Attempt ${fax.attempt} of ${fax.max_attempts}`);
+        const extra = fax.status === "retry_wait"
+          ? `<span class="row-reason">${esc(fax.failure_text || "It did not go through.")} Next try at ${esc(shortTime(fax.next_retry_at))}.</span>`
+          : fax.status === "failed" && fax.failure_text
           ? `<span class="row-reason">${esc(fax.failure_text)}</span>`
           : isActive(fax) ? steps(fax) : "";
         return `<li class="fax-row" tabindex="0" role="button" data-id="${esc(fax.id)}">
@@ -235,6 +245,11 @@
     ];
     if (fax.pages) rows.push(["Pages", fax.pages]);
     if (fax.filename && !inbound && fax.has_file) rows.push(["Document", fax.filename]);
+    if (fax.max_attempts > 1) rows.push(["Attempts", `${fax.attempt} of up to ${fax.max_attempts}`]);
+    if (fax.status === "retry_wait") {
+      rows.push(["Last attempt", fax.failure_text || "It did not go through."]);
+      rows.push(["Next attempt", fullTime(fax.next_retry_at)]);
+    }
     if (fax.status === "failed") rows.push(["Why it failed", fax.failure_text || "No reason was given."]);
     if (!fax.has_file && fax.file_note) rows.push(["Document", fax.file_note]);
 
@@ -242,7 +257,8 @@
       ? `<ul class="timeline">${detail.events
           .map((e) => {
             const tone = e.type === "fax.failed" ? "critical" : e.type === "fax.delivered" || e.type === "fax.received" ? "good" : "";
-            return `<li data-tone="${tone}"><span>${esc(EVENT_LABEL[e.type] || e.type)}</span><time title="${esc(fullTime(e.at))}">${esc(clock(e.at))}</time></li>`;
+            const detail = e.detail && e.type !== "app.retry_scheduled" ? `<small>${esc(e.detail)}</small>` : "";
+            return `<li data-tone="${tone}"><span>${esc(EVENT_LABEL[e.type] || e.type)}${detail}</span><time title="${esc(fullTime(e.at))}">${esc(clock(e.at))}</time></li>`;
           })
           .join("")}</ul>`
       : '<p class="muted small">No step-by-step history was recorded for this fax.</p>';
@@ -250,6 +266,7 @@
     const actions = [];
     if (fax.has_file) actions.push(`<a class="btn" href="fax/${encodeURIComponent(fax.id)}/file" target="_blank" rel="noopener">Open document</a>`);
     if (fax.has_report) actions.push(`<a class="btn" href="fax/${encodeURIComponent(fax.id)}/report" target="_blank" rel="noopener">${fax.status === "delivered" ? "Proof of delivery" : "Transmission report"}</a>`);
+    if (fax.will_retry && fax.status !== "delivered") actions.push(`<button class="btn btn-danger" data-stop="${esc(fax.id)}">Stop retrying</button>`);
     if (!inbound && fax.to) actions.push(`<button class="btn" data-again="${esc(fax.to)}">Send another to this number</button>`);
     if (inbound && fax.from) actions.push(`<button class="btn" data-again="${esc(fax.from)}">Fax this number back</button>`);
 
@@ -287,7 +304,22 @@
   $("drawer-close").addEventListener("click", closeDrawer);
   $("scrim").addEventListener("click", closeDrawer);
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.openId) closeDrawer(); });
-  $("drawer-body").addEventListener("click", (e) => {
+  $("drawer-body").addEventListener("click", async (e) => {
+    const stop = e.target.closest("[data-stop]");
+    if (stop) {
+      stop.disabled = true;
+      try {
+        const resp = await fetch(`api/fax/${encodeURIComponent(stop.dataset.stop)}/stop-retry`, {
+          method: "POST", credentials: "same-origin", headers: { "X-CSRF-Token": csrf, Accept: "application/json" },
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        toast("No further attempts will be made.");
+      } catch (err) {
+        toast("Could not stop the retries. Please try again.");
+      }
+      refresh();
+      return;
+    }
     const again = e.target.closest("[data-again]");
     if (!again) return;
     closeDrawer();
@@ -366,6 +398,10 @@
     const form = new FormData();
     form.append("to", to);
     form.append("document", state.file);
+    if ($("retry").checked) {
+      form.append("retry", "1");
+      form.append("max_attempts", $("max-attempts").value);
+    }
 
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "api/send");

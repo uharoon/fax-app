@@ -49,6 +49,7 @@
         <dt>{{ 'Delivered' if delivered else 'Failed' }}</dt><dd><time datetime="{{ finished | iso }}">{{ finished }} UTC</time></dd>
         {% if fax.page_count %}<dt>Pages</dt><dd>{{ fax.page_count }}</dd>{% endif %}
         {% if duration %}<dt>Call duration</dt><dd>{{ duration }}</dd>{% endif %}
+        {% if fax.attempt and fax.attempt > 1 %}<dt>Attempts</dt><dd>{{ fax.attempt }}{% if delivered %} <span class="sub">Delivered on attempt {{ fax.attempt }}; earlier attempts are listed below.</span>{% endif %}</dd>{% endif %}
         {% if not delivered %}<dt>Reason</dt><dd>{{ failure_text }}</dd>{% endif %}
       </dl>
     </section>
@@ -85,8 +86,8 @@
       <h2>Reference</h2>
       <dl class="facts">
         <dt>Carrier</dt><dd>Telnyx</dd>
-        <dt>Carrier fax ID</dt><dd><code>{{ fax.id }}</code>
-          <span class="sub block">Identifies this transmission in the carrier's own records.</span></dd>
+        <dt>Carrier fax ID</dt><dd><code>{{ fax.telnyx_id or fax.id }}</code>
+          <span class="sub block">Identifies {{ 'the delivered transmission' if delivered else 'the last attempt' }} in the carrier's own records.</span></dd>
       </dl>
     </section>
 

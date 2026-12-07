@@ -30,7 +30,7 @@
       <p>Every document you send or receive is stored encrypted, and only your password can open it. The administrator cannot read your documents.</p>
       <p><strong>Do not forget your password.</strong> If it has to be reset, your stored documents cannot be recovered and are removed. Your fax history stays.</p>
       {% if retention_days %}<p>Documents are deleted automatically after {{ retention_days }} days. Download anything you need to keep.</p>{% endif %}
-      <p class="muted small">The fax carrier necessarily handles each document while it is being sent or received.</p>
+      <p class="muted small">The fax carrier necessarily handles each document while it is being sent or received. While a fax is being retried automatically, the server keeps a temporary copy it can resend; that copy is deleted as soon as the fax is delivered or the attempts end.</p>
     </section>
 
     <section class="card">
