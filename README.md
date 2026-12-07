@@ -55,6 +55,15 @@ Open `https://YOUR-DOMAIN` and sign in as `admin` with `APP_PASSWORD`.
 - **Activity:** every fax, updating live. Filter by In progress, Sent, Received or Failed, or search by
   number or file name. Click a fax for its step-by-step history, the reason for a failure, and the document.
 
+## Proof of delivery
+
+Every finished outgoing fax has a printable record: open the fax in Activity and choose **Proof of delivery**
+(or **Transmission report** for a failed one), then **Print or save as PDF**. It shows the result, both
+numbers, the submitted and delivered times, page count, call duration, the step-by-step history, the
+carrier's fax ID, and a SHA-256 fingerprint of the exact file that was sent. The record is built only from
+what Telnyx reported and stays available after the document itself has been deleted. Faxes sent before
+this feature was added show no fingerprint or call duration. The delivery email links to the record.
+
 ## People and privacy
 
 Accounts are by invitation only; there is no public sign-up.

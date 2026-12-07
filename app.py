@@ -304,6 +304,9 @@ def init_db():
     add_column(conn, "faxes", "user_id", "INTEGER")
     add_column(conn, "faxes", "encrypted", "INTEGER DEFAULT 0")
     add_column(conn, "faxes", "file_deleted_at", "TEXT")
+    add_column(conn, "faxes", "doc_sha256", "TEXT")
+    add_column(conn, "faxes", "doc_bytes", "INTEGER")
+    add_column(conn, "faxes", "duration_secs", "INTEGER")
     add_column(conn, "users", "public_key", "TEXT")
     add_column(conn, "users", "enc_private_key", "TEXT")
     add_column(conn, "users", "kdf_salt", "TEXT")
@@ -411,6 +414,7 @@ def pretty_number(number):
 
 
 app.jinja_env.filters["pretty"] = pretty_number
+app.jinja_env.filters["iso"] = lambda stamp: iso(stamp) or ""
 
 
 @app.context_processor
@@ -825,6 +829,7 @@ def fax_dict(row):
         "failure_text": FAILURE_TEXT.get(reason, reason.replace("_", " ").capitalize() + "." if reason else None),
         "filename": row["filename"],
         "has_file": bool(row["file_path"]),
+        "has_report": row["direction"] == "outbound" and row["status"] in ("delivered", "failed"),
         "file_note": "The stored document has been deleted. Only this history entry remains."
                      if row["file_deleted_at"] and not row["file_path"] else None,
         "created_at": iso(row["created_at"]),
@@ -924,6 +929,9 @@ def api_send():
 
     local_path = DATA_DIR / "sent" / f"{uuid.uuid4().hex}.{ext}"
     upload.save(local_path)
+    # Fingerprint of exactly what was sent, kept for the delivery confirmation even after the document is deleted.
+    doc_bytes = local_path.stat().st_size
+    doc_sha256 = hashlib.sha256(local_path.read_bytes()).hexdigest()
     from_number = user["fax_number"] or FROM_NUMBER
 
     try:
@@ -948,6 +956,7 @@ def api_send():
         (fax["id"], user["id"], from_number, to, fax.get("status", "queued"), str(local_path),
          Path(upload.filename).name[:200], now(), now()),
     )
+    conn.execute("UPDATE faxes SET doc_sha256 = ?, doc_bytes = ? WHERE id = ?", (doc_sha256, doc_bytes, fax["id"]))
     add_event(conn, fax["id"], "app.submitted")
     conn.commit()
     if not by_link:
@@ -975,6 +984,48 @@ def fax_file(fax_id):
     name = row["filename"] or "fax.pdf"
     return send_file(io.BytesIO(data), download_name=name,
                      mimetype=mimetypes.guess_type(name)[0] or "application/octet-stream")
+
+
+# ---------- delivery confirmation ----------
+
+EVENT_LABEL = {
+    "app.submitted": "Handed to the carrier",
+    "fax.queued": "Queued by the carrier",
+    "fax.media.processed": "Document prepared for sending",
+    "fax.sending.started": "Call placed and transmission started",
+    "fax.delivered": "Delivery confirmed by the receiving fax machine",
+    "fax.failed": "Transmission failed",
+}
+
+
+@app.get("/fax/<fax_id>/report")
+@login_required
+def fax_report(fax_id):
+    """Printable record of a finished outgoing fax, built only from what the carrier reported."""
+    row = my_fax(fax_id)
+    if not row or row["direction"] != "outbound" or row["status"] not in ("delivered", "failed"):
+        abort(404)
+    events = db().execute(
+        "SELECT event_type, occurred_at FROM events WHERE fax_id = ? ORDER BY id", (fax_id,)
+    ).fetchall()
+    finished = next((e["occurred_at"] for e in events if e["event_type"] in ("fax.delivered", "fax.failed")),
+                    row["updated_at"])
+    duration = None
+    if row["duration_secs"] is not None:
+        minutes, seconds = divmod(row["duration_secs"], 60)
+        duration = f"{minutes} min {seconds} s" if minutes else f"{seconds} s"
+    reason = row["failure_reason"]
+    return render_template(
+        "report.html",
+        fax=row,
+        delivered=row["status"] == "delivered",
+        submitted=row["created_at"],
+        finished=finished,
+        duration=duration,
+        failure_text=FAILURE_TEXT.get(reason) or (reason or "").replace("_", " ") or "No reason was reported.",
+        events=[{"label": EVENT_LABEL.get(e["event_type"], e["event_type"]), "at": e["occurred_at"]} for e in events],
+        generated=now(),
+    )
 
 
 # ---------- email notifications ----------
@@ -1021,7 +1072,8 @@ def notify(to, event, direction, p):
     page_text = f"Pages: {pages}\n" if pages else ""
     if event == "fax.delivered":
         send_email(to, f"Fax delivered to {recipient}",
-                   f"Your fax to {recipient} was delivered.\n{page_text}")
+                   f"Your fax to {recipient} was delivered.\n{page_text}\n"
+                   f"Delivery confirmation: {site}/fax/{p.get('fax_id')}/report\n")
     elif event == "fax.received":
         send_email(to, f"Fax received from {sender}",
                    f"A fax from {sender} arrived on {recipient}.\n{page_text}\nSign in to read it: {site}\n")
@@ -1114,6 +1166,9 @@ def telnyx_webhook():
             " failure_reason = COALESCE(?, failure_reason), updated_at = ? WHERE id = ?",
             (new_status, p.get("page_count"), p.get("failure_reason"), now(), fax_id),
         )
+
+    if event == "fax.delivered" and str(p.get("call_duration_secs", "")).isdigit():
+        conn.execute("UPDATE faxes SET duration_secs = ? WHERE id = ?", (int(p["call_duration_secs"]), fax_id))
 
     downloaded = None
     if event == "fax.received" and p.get("media_url") and not row["file_path"]:

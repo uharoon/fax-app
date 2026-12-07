@@ -1,0 +1,58 @@
+/* Printable fax record. Always light: it is a document, meant for paper and PDF. */
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+body {
+  font: 14.5px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: #eef0f3;
+  color: #14171c;
+  padding: 20px 16px 48px;
+}
+.toolbar { max-width: 760px; margin: 0 auto 14px; display: flex; justify-content: space-between; gap: 10px; }
+.tool {
+  font: inherit; font-weight: 600; color: #14171c; background: #fff; border: 1px solid #d5d9e0;
+  border-radius: 9px; padding: 8px 14px; cursor: pointer; text-decoration: none;
+}
+.tool-primary { background: #2f5fe0; border-color: #2f5fe0; color: #fff; }
+
+.sheet {
+  max-width: 760px; margin: 0 auto; background: #fff; border: 1px solid #dfe2e7; border-radius: 6px;
+  padding: 44px 48px; box-shadow: 0 2px 10px rgba(16, 24, 40, .06);
+}
+.head { display: flex; justify-content: space-between; align-items: flex-start; gap: 20px; flex-wrap: wrap; padding-bottom: 18px; border-bottom: 2px solid #14171c; }
+.kicker { margin: 0 0 2px; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #5b6370; }
+h1 { margin: 0; font-size: 26px; line-height: 1.2; }
+h2 { margin: 0 0 8px; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #5b6370; }
+.result { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; padding: 8px 14px; border-radius: 999px; border: 1.5px solid; white-space: nowrap; }
+.result-good { color: #0b6b1c; border-color: #0aac23; background: #e6f6e9; }
+.result-bad { color: #a32021; border-color: #dc3c3d; background: #fde9e9; }
+.lead { font-size: 16px; margin: 20px 0 6px; }
+section { margin-top: 24px; break-inside: avoid; }
+
+.facts { display: grid; grid-template-columns: 150px 1fr; margin: 0; border-top: 1px solid #e2e5ea; }
+.facts dt, .facts dd { margin: 0; padding: 8px 0; border-bottom: 1px solid #e2e5ea; }
+.facts dt { color: #5b6370; }
+.facts dd { font-weight: 550; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.sub { font-weight: 400; color: #5b6370; font-size: 13px; }
+.block { display: block; margin-top: 2px; }
+code { font: 12.5px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace; overflow-wrap: anywhere; }
+
+.steps { width: 100%; border-collapse: collapse; border-top: 1px solid #e2e5ea; }
+.steps td { padding: 7px 0; border-bottom: 1px solid #e2e5ea; vertical-align: top; }
+.steps .when { text-align: right; color: #5b6370; white-space: nowrap; padding-left: 16px; font-variant-numeric: tabular-nums; }
+
+.foot { margin-top: 28px; padding-top: 14px; border-top: 2px solid #14171c; font-size: 12.5px; color: #5b6370; }
+.foot p { margin: 0 0 6px; }
+
+@media (max-width: 600px) {
+  .sheet { padding: 26px 20px; }
+  .facts { grid-template-columns: 110px 1fr; }
+  .steps .when { white-space: normal; }
+}
+@media print {
+  @page { margin: 16mm; }
+  body { background: #fff; padding: 0; }
+  .no-print { display: none !important; }
+  .sheet { border: 0; box-shadow: none; padding: 0; max-width: none; }
+  .result { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+}

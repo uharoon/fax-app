@@ -249,6 +249,7 @@
 
     const actions = [];
     if (fax.has_file) actions.push(`<a class="btn" href="fax/${encodeURIComponent(fax.id)}/file" target="_blank" rel="noopener">Open document</a>`);
+    if (fax.has_report) actions.push(`<a class="btn" href="fax/${encodeURIComponent(fax.id)}/report" target="_blank" rel="noopener">${fax.status === "delivered" ? "Proof of delivery" : "Transmission report"}</a>`);
     if (!inbound && fax.to) actions.push(`<button class="btn" data-again="${esc(fax.to)}">Send another to this number</button>`);
     if (inbound && fax.from) actions.push(`<button class="btn" data-again="${esc(fax.from)}">Fax this number back</button>`);
 

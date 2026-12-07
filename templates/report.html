@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ 'Fax delivery confirmation' if delivered else 'Fax transmission report' }} · {{ fax.to_number | pretty }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='report.css', v=asset_version) }}">
+</head>
+<body>
+  <div class="toolbar no-print">
+    <a class="tool" href="{{ url_for('home') }}">Back to faxes</a>
+    <button class="tool tool-primary" id="print">Print or save as PDF</button>
+  </div>
+
+  <main class="sheet">
+    <header class="head">
+      <div>
+        <p class="kicker">Fax transmission record</p>
+        <h1>{{ 'Delivery confirmation' if delivered else 'Transmission report' }}</h1>
+      </div>
+      <div class="result {{ 'result-good' if delivered else 'result-bad' }}">
+        {% if delivered %}
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>
+        <span>Delivered successfully</span>
+        {% else %}
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        <span>Not delivered</span>
+        {% endif %}
+      </div>
+    </header>
+
+    <p class="lead">
+      {% if delivered %}
+      The receiving fax machine at <strong>{{ fax.to_number | pretty }}</strong> acknowledged receipt of
+      {% if fax.page_count %}<strong>{{ fax.page_count }} page{{ '' if fax.page_count == 1 else 's' }}</strong>{% else %}this fax{% endif %}
+      on <strong><time datetime="{{ finished | iso }}">{{ finished }} UTC</time></strong>.
+      {% else %}
+      The fax to <strong>{{ fax.to_number | pretty }}</strong> could not be delivered. {{ failure_text }}
+      {% endif %}
+    </p>
+
+    <section>
+      <h2>Transmission</h2>
+      <dl class="facts">
+        <dt>Result</dt><dd>{{ 'Delivered' if delivered else 'Failed' }}</dd>
+        <dt>Sent to</dt><dd>{{ fax.to_number | pretty }}{% if fax.to_number | pretty != fax.to_number %} <span class="sub">{{ fax.to_number }}</span>{% endif %}</dd>
+        <dt>Sent from</dt><dd>{{ fax.from_number | pretty }}{% if fax.from_number | pretty != fax.from_number %} <span class="sub">{{ fax.from_number }}</span>{% endif %}</dd>
+        <dt>Submitted</dt><dd><time datetime="{{ submitted | iso }}">{{ submitted }} UTC</time></dd>
+        <dt>{{ 'Delivered' if delivered else 'Failed' }}</dt><dd><time datetime="{{ finished | iso }}">{{ finished }} UTC</time></dd>
+        {% if fax.page_count %}<dt>Pages</dt><dd>{{ fax.page_count }}</dd>{% endif %}
+        {% if duration %}<dt>Call duration</dt><dd>{{ duration }}</dd>{% endif %}
+        {% if not delivered %}<dt>Reason</dt><dd>{{ failure_text }}</dd>{% endif %}
+      </dl>
+    </section>
+
+    <section>
+      <h2>Document</h2>
+      <dl class="facts">
+        {% if fax.filename %}<dt>File name</dt><dd>{{ fax.filename }}</dd>{% endif %}
+        {% if fax.doc_bytes %}<dt>File size</dt><dd>{{ '{:,}'.format(fax.doc_bytes) }} bytes</dd>{% endif %}
+        {% if fax.doc_sha256 %}
+        <dt>Fingerprint</dt>
+        <dd><code>{{ fax.doc_sha256 }}</code>
+          <span class="sub block">SHA-256 of the file as submitted. Anyone holding the same file can compute this value to confirm it is the document that was sent.</span></dd>
+        {% else %}
+        <dt>Fingerprint</dt><dd><span class="sub">Not recorded for this fax.</span></dd>
+        {% endif %}
+      </dl>
+    </section>
+
+    {% if events %}
+    <section>
+      <h2>Step by step</h2>
+      <table class="steps">
+        <tbody>
+          {% for e in events %}
+          <tr><td>{{ e.label }}</td><td class="when"><time datetime="{{ e.at | iso }}">{{ e.at }} UTC</time></td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endif %}
+
+    <section>
+      <h2>Reference</h2>
+      <dl class="facts">
+        <dt>Carrier</dt><dd>Telnyx</dd>
+        <dt>Carrier fax ID</dt><dd><code>{{ fax.id }}</code>
+          <span class="sub block">Identifies this transmission in the carrier's own records.</span></dd>
+      </dl>
+    </section>
+
+    <footer class="foot">
+      <p>This record was generated on <time datetime="{{ generated | iso }}">{{ generated }} UTC</time> from the delivery
+        report the carrier issued for this transmission. {% if delivered %}“Delivered” means the receiving fax machine completed the
+        fax handshake and acknowledged every page; it does not show that a person has read the document.{% endif %}</p>
+      <p id="tz-note" class="tz"></p>
+    </footer>
+  </main>
+  <script src="{{ url_for('static', filename='report.js', v=asset_version) }}"></script>
+</body>
+</html>
